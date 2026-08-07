@@ -282,7 +282,6 @@
 - gimmick.tera_used
 - condition.unknown
 - condition.aurora_veil_turns_active_scaled_by_8
-- condition.crafty_shield_turns_active_scaled_by_8
 - condition.fire_pledge_turns_active_scaled_by_8
 - condition.g_max_cannonade_turns_active_scaled_by_8
 - condition.g_max_steelsurge_turns_active_scaled_by_8
@@ -299,7 +298,8 @@
 - condition.stealth_rock
 - condition.sticky_web
 - condition.tailwind_turns_active_scaled_by_8
-- condition.toxic_spikes
+- condition.toxic_spikes_1_stack
+- condition.toxic_spikes_2_stack
 - condition.water_pledge_turns_active_scaled_by_8
 
 **Layers:**
