@@ -2,11 +2,11 @@ import asyncio, httpx, json, time
 from pathlib import Path
 
 website_url = "https://replay.pokemonshowdown.com"
-format = "gen9championsvgc2026regma"
+format = "gen9championsvgc2026regmabo3"
 data_path = Path(__file__).resolve().parents[2] / "data" / "replay_data.json"
 batch_size = 500
 num_request_attempts = 3
-num_concurrent_requests = 15
+num_concurrent_requests = 100
 
 
 def get_existing_replay_ids() -> tuple[set[str], int]:

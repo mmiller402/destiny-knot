@@ -66,12 +66,14 @@ with open(data_path / "game_data" / "moves.json", "r") as f:
     moves: list[str] = json.load(f)
 
 
-def embed_battle(battle: AbstractBattle) -> dict:
+def embed_battle(
+    battle: AbstractBattle, static_mons: list[Pokemon], opp_static_mons: list[Pokemon]
+) -> dict:
     assert isinstance(battle, DoubleBattle)
 
     if battle.teampreview:
-        return embed_teampreview(battle)
-    return embed_global(battle)
+        return embed_teampreview(battle, static_mons, opp_static_mons)
+    return embed_global(battle, static_mons, opp_static_mons)
 
     glob = PolicyPlayer.embed_global(battle)
     side = PolicyPlayer.embed_side(battle, fake_rating)
@@ -100,9 +102,7 @@ def embed_battle(battle: AbstractBattle) -> dict:
         )
         for i, p in enumerate(battle.opponent_team.values())
     ]
-    opp_pokemons += [np.zeros(pokemon_obs_len, dtype=np.float32)] * (
-        6 - len(opp_pokemons)
-    )
+    opp_pokemons += [np.zeros(pokemon_obs_len, dtype=np.float32)] * (6 - len(opp_pokemons))
     return np.concatenate(
         [np.concatenate([glob, side, p]) for p in pokemons]
         + [np.concatenate([glob, opp_side, p]) for p in opp_pokemons],
@@ -110,7 +110,9 @@ def embed_battle(battle: AbstractBattle) -> dict:
     )
 
 
-def embed_global(battle: DoubleBattle) -> dict:
+def embed_global(
+    battle: DoubleBattle, static_mons: list[Pokemon], opp_static_mons: list[Pokemon]
+) -> dict:
 
     # Weather
     weather = {
@@ -124,64 +126,84 @@ def embed_global(battle: DoubleBattle) -> dict:
         for f in battle.fields
     }
 
+    # Get legal actions for pokemon
+    mask_1 = DoublesEnv.get_action_mask_individual(battle, 0)
+    mask_2 = DoublesEnv.get_action_mask_individual(battle, 1)
+    action_space = {
+        "total": DoublesEnv.get_action_space_size(battle.gen),
+        "pokemon_1": mask_1,
+        "pokemon_2": mask_2,
+    }
+
     # Combine data
     global_data = {
+        "teampreview": False,
         "weather": weather,
         "field": field,
-        "side_1": embed_side(battle),
-        "side_2": embed_side(battle, True),
+        "force_switch": battle.force_switch,
+        "available_moves": {
+            "mon_1": [move.id for move in battle.available_moves[0]],
+            "mon_2": [move.id for move in battle.available_moves[1]],
+        },
+        "action_space": action_space,
+        "side_1": embed_side(battle, static_mons),
+        "side_2": embed_side(battle, opp_static_mons, True),
     }
 
     return global_data
 
 
-def embed_side(battle: DoubleBattle, opp: bool = False) -> dict:
+def embed_side(battle: DoubleBattle, static_mons: list[Pokemon], opp: bool = False) -> dict:
 
     # Conditions
-    condition = (
-        {f"{c.name.lower()}": battle.side_conditions[c] for c in battle.side_conditions}
-        if not opp
-        else {
-            f"{c.name.lower()}": battle.opponent_side_conditions[c]
-            for c in battle.opponent_side_conditions
-        }
-    )
+    c = battle.side_conditions if not opp else battle.opponent_side_conditions
+    conditions = {
+        f"{cnd.name.lower()}_turns_active": (min(battle.turn - c[cnd], 8)) if cnd in c else 0
+        for cnd in SideCondition
+        if cnd not in STACKABLE_CONDITIONS and cnd is not SideCondition.UNKNOWN
+    }
+    conditions |= {
+        f"{cnd.name.lower()}_stacks": c[cnd] if cnd in c else 0 for cnd in STACKABLE_CONDITIONS
+    }
 
     # Pokemon
-    pokemon = (
-        [
-            [embed_pokemon(p) for p in list(battle.team.values()) if p.active],
-            [embed_pokemon(p) for p in list(battle.team.values()) if not p.active],
-        ]
-        if not opp
-        else [
-            [embed_pokemon(p) for p in list(battle.opponent_team.values()) if p.active],
-            [
-                embed_pokemon(p)
-                for p in list(battle.opponent_team.values())
-                if not p.active
-            ],
-        ]
-    )
+    # Array of (dynamic, static), plus whether it is active (mons[0] = active, mons[1] = bench)
+    mons: list[list[tuple[Pokemon | None, Pokemon]]] = [
+        [],
+        [],
+    ]
+    for static_mon in static_mons:
+        active_equivalent = (
+            equivalent_mon(static_mon, battle.team.values())
+            if not opp
+            else equivalent_mon(static_mon, battle.opponent_team.values())
+        )
+        if not active_equivalent or not active_equivalent.active:
+            mons[1].append((active_equivalent, static_mon))
+        else:
+            mons[0].append((active_equivalent, static_mon))
+
+    pokemon_data = [
+        [embed_pokemon(*p) for p in mons[0]],
+        [embed_pokemon(*p) for p in mons[1]],
+    ]
 
     # Combine data
     side_data = {
-        "used_mega": (
-            battle.used_mega_evolve if not opp else battle.opponent_used_mega_evolve
-        ),
-        "condition": condition,
-        "active": pokemon[0],
-        "bench": pokemon[1],
+        "used_mega": (battle.used_mega_evolve if not opp else battle.opponent_used_mega_evolve),
+        "conditions": conditions,
+        "active": pokemon_data[0],
+        "bench": pokemon_data[1],
     }
 
     return side_data
 
 
-def embed_pokemon(pokemon: Pokemon) -> dict:
+def embed_pokemon(pokemon: Pokemon, static_mon: Pokemon) -> dict:
     """Embed a Pokemon's stats, moves, status, and effects."""
 
-    static = embed_pokemon_static(pokemon)
-    dynamic = embed_pokemon_dynamic(pokemon)
+    static = embed_pokemon_static(static_mon)
+    dynamic = embed_pokemon_dynamic(pokemon, static_mon)
 
     pokemon_data = {
         "static": static,
@@ -217,9 +239,7 @@ def embed_pokemon(pokemon: Pokemon) -> dict:
     status = [float(s == pokemon.status) for s in Status]
     status_counter = pokemon.status_counter / 16
     boosts = [b / 6 for b in pokemon.boosts.values()]
-    effects = [
-        (min(pokemon.effects[e], 8) / 8 if e in pokemon.effects else 0) for e in Effect
-    ]
+    effects = [(min(pokemon.effects[e], 8) / 8 if e in pokemon.effects else 0) for e in Effect]
     first_turn = float(pokemon.first_turn)
     protect_counter = pokemon.protect_counter / 5
     must_recharge = float(pokemon.must_recharge)
@@ -297,54 +317,81 @@ def embed_move(move: Move) -> npt.NDArray[np.float32]:
     )
 
 
-def embed_pokemon_static(pokemon: Pokemon) -> dict:
+def embed_pokemon_static(static_mon: Pokemon) -> dict:
 
-    moves = [m for m in list(pokemon.moves.values())]
-    moves += ["unknown" for i in range(4 - len(moves))]
+    moves = [m for m in list(static_mon.moves.values())]
+    moves += ["unknown" for _ in range(4 - len(moves))]
 
     pokemon_static_data = {
-        "name": pokemon.name,
-        **{
-            f"move_{i}_id": embed_move_static(m)["id"] if m != "unknown" else "unknown"
-            for i, m in enumerate(moves)
-        },
+        "species": static_mon.species,
+        "type_1": static_mon.type_1.name.lower(),
+        "type_2": static_mon.type_2.name.lower() if static_mon.type_2 else "none",
+        "gender": static_mon.gender.name.lower(),
+        **{f"move_{i}": m.id for i, m in enumerate(moves)},
     }
 
     return pokemon_static_data
 
 
-def embed_pokemon_dynamic(pokemon: Pokemon) -> dict:
+def embed_pokemon_dynamic(pokemon: Pokemon | None, static_mon: Pokemon) -> dict:
 
+    pokemon_dynamic_data = {}
+
+    if not pokemon:
+        ability = "unknown" if static_mon.base_ability is None else static_mon.ability
+        item = static_mon.item
+        effects = {
+            e.name.lower(): static_mon.effects[e] if e in static_mon.effects else 0 for e in Effect
+        }
+        moves = {
+            f"move_{i}": embed_move_dynamic(m)
+            for i, m in enumerate(list(static_mon.moves.values()))
+        }
+        pokemon_dynamic_data = {
+            "base_stats": static_mon.base_stats,
+            "ability": ability,
+            "item": item,
+            "active": False,
+            "hp_fraction": 1.0,
+            "first_turn": False,
+            "protect_counter": 0,
+            "must_recharge": False,
+            "preparing": False,
+            "effects": effects,
+            "status": "none",
+            "boosts": static_mon.boosts,
+            **moves,
+        }
+        return pokemon_dynamic_data
+
+    ability = ""
+    if pokemon.ability is None:
+        ability = "unknown" if static_mon.base_ability is None else "none"
+    else:
+        ability = pokemon.ability
+    item = (
+        static_mon.item
+        if pokemon.item == "unknown_item"
+        else (pokemon.item if pokemon.item else "none")
+    )
+    effects = {e.name.lower(): pokemon.effects[e] if e in pokemon.effects else 0 for e in Effect}
+    moves = {f"move_{i}": embed_move_dynamic(m) for i, m in enumerate(list(pokemon.moves.values()))}
     pokemon_dynamic_data = {
-        "ability_id": abilities.index(
-            "null" if pokemon.ability is None else pokemon.ability
-        ),
-        "item_id": items.index("null" if pokemon.item is None else pokemon.item),
+        "base_stats": pokemon.base_stats,
+        "ability": ability,
+        "item": item,
         "active": pokemon.active,
         "hp_fraction": pokemon.current_hp_fraction,
         "first_turn": pokemon.first_turn,
         "protect_counter": pokemon.protect_counter,
         "must_recharge": pokemon.must_recharge,
         "preparing": pokemon.preparing,
-        "effects": {f"{e.name.lower()}": pokemon.effects[e] for e in pokemon.effects},
-        "status": {"id": pokemon.status.name if pokemon.status else "none"},
+        "effects": effects,
+        "status": pokemon.status.name if pokemon.status else "none",
         "boosts": pokemon.boosts,
-        **{
-            f"move_{i}": embed_move_dynamic(m)
-            for i, m in enumerate(list(pokemon.moves.values()))
-        },
+        **moves,
     }
-
     return pokemon_dynamic_data
-
-
-def embed_move_static(move: Move) -> dict:
-
-    move_static_data = {
-        "id": moves.index(move.id),
-    }
-
-    return move_static_data
 
 
 def embed_move_dynamic(move: Move) -> dict:
@@ -357,5 +404,21 @@ def embed_move_dynamic(move: Move) -> dict:
     return move_dynamic_data
 
 
-def embed_teampreview(battle: DoubleBattle) -> dict:
-    return {"phase": "teampreview"}
+def embed_teampreview(battle: DoubleBattle, static_mons: list[Pokemon], opp_static_mons) -> dict:
+
+    mons = [embed_pokemon(None, mon) for mon in static_mons]
+    opp_mons = [embed_pokemon(None, mon) for mon in opp_static_mons]
+    return {"teampreview": True, "pokemon": mons, "opp_pokemon": opp_mons}
+
+
+def equivalent_mon(mon: Pokemon | None, arr: list[Pokemon]) -> Pokemon | None:
+    """Returns arr's equivalent of mon, by species, finding both base form/mega
+    Args:
+        mon (Pokemon): The pokemon you want to find the equivalent of
+        arr (list[Pokemon]): The array of pokemon you are searching
+    Returns:
+        Pokemon | None: The pokemon you are looking for, or None if it doesn't exist
+    """
+    if not mon:
+        return None
+    return next((p for p in arr if p.base_species == mon.base_species), None)

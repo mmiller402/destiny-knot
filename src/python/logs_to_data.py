@@ -21,7 +21,7 @@ import numpy.typing as npt
 
 # from imitation.data.types import Trajectory
 from poke_env import to_id_str
-from poke_env.battle import SPECIAL_MOVES, AbstractBattle, DoubleBattle, Move
+from poke_env.battle import Pokemon, SPECIAL_MOVES, AbstractBattle, DoubleBattle, Move
 from poke_env.environment import DoublesEnv
 from poke_env.player import (
     BattleOrder,
@@ -36,7 +36,7 @@ from poke_env.ps_client import AccountConfiguration
 # from vgc_bench.src.utils import chunk_obs_len
 
 # My imports
-from embed_state import embed_battle
+from embed_state import embed_battle, equivalent_mon
 
 _READER_LOOP: asyncio.AbstractEventLoop | None = None
 
@@ -64,7 +64,7 @@ class LogReader(Player):
     MESSAGES_TO_IGNORE = Player.MESSAGES_TO_IGNORE | {"uhtml"}
 
     states: list[DoubleBattle]
-    actions: list[npt.NDArray[np.int64]]
+    actions: list[list[int]]
     msg: str | None
 
     def __init__(self, *args, **kwargs):
@@ -73,6 +73,10 @@ class LogReader(Player):
         self.states = []
         self.actions = []
         self.next_msg = None
+
+        # Keeps track of the pokemon that are brought to the battle and their moves, abilities, and items
+        self.static_mons = []
+        self.opp_static_mons = []
 
         async def _noop(*args, **kwargs):
             pass
@@ -84,6 +88,29 @@ class LogReader(Player):
     ):
         """Override to do nothing; log replay handles battle progression."""
         pass
+
+    @staticmethod
+    def _prepare_replay_action_space(
+        battle: DoubleBattle, known_mons: list[Pokemon] | None = None
+    ) -> None:
+        """Reconstruct request data that is unavailable when replaying text logs."""
+        active_pokemon = battle.active_pokemon
+        known_team = known_mons or list(battle.team.values())
+        active_ids = {id(pokemon) for pokemon in active_pokemon if pokemon is not None}
+        available_switches = [
+            equivalent
+            for static_mon in known_team
+            if (equivalent := equivalent_mon(static_mon, battle.team.values())) is not None
+            and not equivalent.fainted
+            and id(equivalent) not in active_ids
+        ]
+
+        battle._available_moves = [
+            list(active.moves.values())[:4] if active is not None and not active.fainted else []
+            for active in active_pokemon
+        ]
+        battle._available_switches = [available_switches.copy() for _ in range(2)]
+        battle._force_switch = [active is None or active.fainted for active in active_pokemon]
 
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         """
@@ -97,14 +124,17 @@ class LogReader(Player):
         """
         assert self.next_msg is not None
         assert isinstance(battle, DoubleBattle)
+        self._prepare_replay_action_space(battle)
         order1 = self.get_order(battle, self.next_msg, 0)
         order2 = self.get_order(battle, self.next_msg, 1)
         order = DoubleBattleOrder(order1, order2)
-        action = DoublesEnv.order_to_action(order, battle, fake=True)
-        battle._available_moves = [[], []]
-        if 0 not in action or not (
-            np.all(action == 0) or f"|faint|{battle.player_role}" in self.next_msg
-        ):
+        action = list(DoublesEnv.order_to_action(order, battle, fake=True))
+        battle._can_mega_evolve = [order1.mega, order2.mega]
+        battle._can_tera = [order1.terastallize, order2.terastallize]
+        has_switch = any(
+            isinstance(single_order.order, Pokemon) for single_order in (order1, order2)
+        )
+        if sum(action) > 0 or has_switch:
             self.states += [deepcopy(battle)]
             self.actions += [action]
         return order
@@ -133,7 +163,7 @@ class LogReader(Player):
         order1a = SingleBattleOrder(list(battle.team.values())[id1 - 1])
         order1b = SingleBattleOrder(list(battle.team.values())[id2 - 1])
         order1 = DoubleBattleOrder(order1a, order1b)
-        action1 = DoublesEnv.order_to_action(order1, battle, fake=True)
+        action1 = list(DoublesEnv.order_to_action(order1, battle, fake=True))
         self._teampreview_state2 = deepcopy(battle)
         self.states += [state1]
         self.actions += [action1]
@@ -156,10 +186,7 @@ class LogReader(Player):
         lines = msg.split("\n")
         order = PassBattleOrder()
         for line in lines:
-            if (
-                line.startswith(f"|move|{battle.player_role}{slot}: ")
-                and "[from]" not in line
-            ):
+            if line.startswith(f"|move|{battle.player_role}{slot}: ") and "[from]" not in line:
                 [_, _, identifier, move_id, target_identifier, *_] = line.split("|")
                 active = battle.active_pokemon[pos]
                 assert active is not None, battle.player_role
@@ -172,10 +199,10 @@ class LogReader(Player):
                     if move is None:
                         move = Move(move_id, gen=battle.gen)
                         active._add_move(move_id)
+                    if move not in battle._available_moves[pos]:
+                        battle._available_moves[pos].append(move)
                 target_lines = [
-                    line
-                    for line in msg.split("\n")
-                    if f"|switch|{target_identifier}" in line
+                    line for line in msg.split("\n") if f"|switch|{target_identifier}" in line
                 ]
                 target_details = target_lines[0].split("|")[3] if target_lines else ""
                 target = (
@@ -191,9 +218,9 @@ class LogReader(Player):
                     terastallize=did_tera,
                     move_target=battle.to_showdown_target(move, target),
                 )
-            elif line.startswith(
-                f"|switch|{battle.player_role}{slot}: "
-            ) or line.startswith(f"|drag|{battle.player_role}{slot}: "):
+            elif line.startswith(f"|switch|{battle.player_role}{slot}: ") or line.startswith(
+                f"|drag|{battle.player_role}{slot}: "
+            ):
                 [_, _, identifier, details, *_] = line.split("|")
                 mon = battle.get_pokemon(identifier, details=details)
                 order = SingleBattleOrder(mon)
@@ -225,9 +252,7 @@ class LogReader(Player):
         index = list(battle.team.values()).index(mon)
         return index + 1
 
-    async def follow_log(
-        self, tag: str, log: str
-    ) -> tuple[list[dict], npt.NDArray[np.int64]]:
+    async def follow_log(self, tag: str, log: str) -> dict:
         """
         Replay a battle log to extract embedded states and actions.
 
@@ -236,7 +261,7 @@ class LogReader(Player):
             log: The full battle log string.
 
         Returns:
-            Tuple of (embedded_states, actions) arrays for the trajectory.
+            A battle embedding containing team preview and action-bearing states.
         """
         self.states = []
         self.actions = []
@@ -248,6 +273,12 @@ class LogReader(Player):
         battle.logger = None
         split_messages = [m.split("|") for m in messages[0].split("\n")]
         await self._handle_battle_message(split_messages)
+
+        # Clone info from battle.team to teampreview_team to account for open team sheet info
+        battle.teampreview_team[:] = [deepcopy(p) for p in battle.team.values()]
+        battle.teampreview_opponent_team[:] = [deepcopy(p) for p in battle.opponent_team.values()]
+        # battle.teampreview_team should now accurately hold open team sheet data
+
         for i in range(1, len(messages)):
             split_messages = [m.split("|") for m in messages[i].split("\n")]
             self.next_msg = messages[i]
@@ -259,23 +290,76 @@ class LogReader(Player):
                 self.choose_move(battle)
             await self._handle_battle_message(split_messages)
         self.states += [deepcopy(battle)]
-        revealed_indices = [
-            i for i, p in enumerate(battle.team.values(), start=1) if p.revealed
-        ]
+
+        revealed_indices = [i for i, p in enumerate(battle.team.values(), start=1) if p.revealed]
         non_lead_revealed = [i for i in revealed_indices if i not in self.actions[0]]
+        opp_revealed_indices = [
+            i for i, p in enumerate(battle.opponent_team.values(), start=1) if p.revealed
+        ]
+        opp_non_lead_revealed = [i for i in opp_revealed_indices if i not in self.actions[0]]
+
+        # Correlate the list of pokemon chosen to the list of pokemon in teampreview
+        self.static_mons = []
+        self.opp_static_mons = []
+        for i in revealed_indices:
+            static_mon = equivalent_mon(list(battle.team.values())[i - 1], battle.teampreview_team)
+            if i in non_lead_revealed:
+                self.static_mons.append(static_mon)
+            else:
+                self.static_mons.insert(0, static_mon)
+        for i in opp_revealed_indices:
+            static_mon = equivalent_mon(
+                list(battle.opponent_team.values())[i - 1], battle.teampreview_opponent_team
+            )
+            if i in opp_non_lead_revealed:
+                self.opp_static_mons.append(static_mon)
+            else:
+                self.opp_static_mons.insert(0, static_mon)
+
         if len(non_lead_revealed) > 1:
             assert len(non_lead_revealed) == 2
             self.states.insert(1, self._teampreview_state2)
-            self.actions.insert(1, np.array(non_lead_revealed))
-        actions = np.stack(self.actions, axis=0)
-        return self.embed_states(self.states, actions, revealed_indices), actions
+            self.actions.insert(1, non_lead_revealed)
+        actions = [[int(value) for value in action] for action in self.actions]
+
+        embedded_states = self.embed_states(
+            self.states, actions, revealed_indices, self.static_mons, self.opp_static_mons
+        )
+
+        has_backline_preview = len(actions) > 1 and self.states[1].teampreview
+        battle_start = 2 if has_backline_preview else 1
+        battle_state_actions = [
+            {"state": state, "action": action}
+            for state, action in zip(embedded_states[battle_start:], actions[battle_start:])
+        ]
+        team_preview_actions = {
+            "lead": {
+                "slot_1": actions[0][0],
+                "slot_2": actions[0][1],
+            },
+            "back": {
+                "slot_1": actions[1][0] if has_backline_preview else None,
+                "slot_2": actions[1][1] if has_backline_preview else None,
+            },
+        }
+
+        return {
+            "teampreview": {
+                "state": embedded_states[0],
+                "actions": team_preview_actions,
+            },
+            "battle_states": battle_state_actions,
+            "terminal_state": embedded_states[-1],
+        }
 
     # This method has been modified to output data in a friendlier way
     @staticmethod
     def embed_states(
         states: list[DoubleBattle],
-        actions: npt.NDArray[np.int64],
+        actions: list[list[int]],
         revealed_indices: list[int],
+        static_mons: list[Pokemon],
+        opp_static_mons: list[Pokemon],
     ) -> list[dict]:
 
         embedded_states = []
@@ -283,12 +367,13 @@ class LogReader(Player):
             if i == 0:
                 teampreview_draft = []
             elif i == 1 and state.teampreview:
-                teampreview_draft = actions[0].tolist()
+                teampreview_draft = actions[0]
             else:
                 teampreview_draft = revealed_indices
             for j, mon in enumerate(state.team.values(), start=1):
                 mon._selected_in_teampreview = j in teampreview_draft
-            embedded_state = embed_battle(state)
+            LogReader._prepare_replay_action_space(state, static_mons)
+            embedded_state = embed_battle(state, static_mons, opp_static_mons)
             embedded_states += [embedded_state]
         return embedded_states
 
@@ -307,11 +392,12 @@ def process_log(
         only_winner: If True, only return trajectory if this player won.
 
     Returns:
-        Trajectory object if criteria met, None otherwise.
+        Battle embedding if criteria are met, otherwise None.
     """
     start_index = log.index(f"|player|{role}|")
     end_index = log.index("\n", start_index)
     _, _, _, username, _, rating = log[start_index:end_index].split("|")
+    rating_value = int(rating) if rating else -1
     win_start_index = log.index("|win|")
     win_end_index = log.index("\n", win_start_index)
     _, _, winner = log[win_start_index:win_end_index].split("|")
@@ -330,30 +416,62 @@ def process_log(
             player.follow_log(tag, log), _READER_LOOP
         ).result()
         if results is not None:
-            states, actions = results
-            return states
-            traj = Trajectory(obs=states, acts=actions, infos=None, terminal=True)
-            return traj
+            results["battle_id"] = tag
+            results["pov_won"] = winner == username
+            results["rating"] = rating_value
+            return results
+
+
+# Patch the register teampreview function so that it populates player's team as well
+def patched_register_teampreview_pokemon(self: DoubleBattle, player: str, details: str):
+    mon = Pokemon(details=details, gen=self.gen)
+    if player != self._player_role:
+        self._teampreview_opponent_team.append(mon)
+    else:
+        self._teampreview_team.append(mon)
+
+
+def pokemon_in_known_team(known_team: dict[str, Pokemon], mon: Pokemon) -> Pokemon | None:
+    """Returns the pokemon from the known_team if it is in team
+    Args:
+        known_team (dict[str, Pokemon]): The known static team dict
+        mon (Pokemon): The pokemon you are trying to find
+    Returns:
+        Pokemon | None: The pokemon, if it is in known_team, else None
+    """
+    return known_team.get(mon.species, default=None)
+
+
+DoubleBattle._register_teampreview_pokemon = patched_register_teampreview_pokemon
 
 
 data_path = Path(__file__).resolve().parents[2] / "data"
 replay_path = data_path / "replay_data.json"
 save_path = data_path / "test_embed_states.json"
 
-num_replays = 500
+num_replays = 100
+tags = []
 logs = []
 with open(replay_path, "r") as f:
     i = 0
     for line in f:
         replay_json = json.loads(line)
+        tags.append(replay_json["id"])
         logs.append(replay_json["log"])
         i += 1
-        if i >= num_replays:
+        if i > num_replays:
             break
 
 _init_worker_loop()
-
-with open(save_path, "a") as f:
-    for log in logs:
-        l = process_log("gen9championsvgc2026regma-2582595239", log, "p1", None, False)
-        print(json.dumps(l), file=f)
+num_errors = 0
+with open(save_path, "w") as f:
+    for i in range(len(logs)):
+        # l = process_log(tags[i], logs[i], "p1", None, False)
+        # print(json.dumps(l, indent=2), file=f)
+        try:
+            l = process_log(tags[i], logs[i], "p1", None, False)
+            print(json.dumps(l), file=f)
+        except Exception as e:
+            print(tags[i])
+            num_errors += 1
+print("Errors: " + str(num_errors))
