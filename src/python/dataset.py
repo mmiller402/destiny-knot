@@ -53,6 +53,7 @@ BATTLE_FIELDS: dict[str, tuple[tuple, str]] = {
     "id": ((), "<U64"),
     "pov": ((), "int8"),  # 1 = the record is from p1's side, 2 = from p2's side
     "set_id": ((), "<U96"),
+    "format": ((), "int8"),  # Showdown format code (vocab "formats"): which regulation
     "split": ((), "int8"),
     "opp_brought_final": ((N_SLOTS,), "int8"),  # belief labels ('brought' codes), known by game end
     "rating": ((2,), "float32"),
@@ -198,6 +199,7 @@ class Encoder:
         b["id"] = np.array(record["battle_id"], dtype="<U64")
         b["pov"] = int(record["pov"][1])
         b["set_id"] = np.array(record["set_id"], dtype="<U96")
+        b["format"] = self.v["formats"].code(record["format"])
         b["split"] = split_of(record["set_id"])
         for slot, status in record["opponent_brought_final"].items():
             b["opp_brought_final"][slot - 1] = self.v["brought"].code(status)

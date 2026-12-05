@@ -1,781 +1,509 @@
-from torchinfo import summary
+"""
+Destiny Knot networks (see MODELS.md).
+
+- `EntityEncoders`: shared encoders for moves, abilities, items, effects, conditions and Pokemon
+  team sheets. Each ID is its normalized numeric feature row plus a small learned ID vector.
+- `TeamPreviewNet`: attention over the 12 team sheets; pointer heads for leads (slot a, then b)
+  and back (unordered pair) for both players; win-probability head.
+- `BattleNet`: attention over 12 Pokemon, field and side tokens; per-slot policy over the 47
+  options for the POV player and the opponent (slot b sees slot a's choice); win probability;
+  belief over which unrevealed opponent Pokemon were brought.
+
+Inputs are the batches built by model_data.py. Sizes come from `ModelConfig`.
+"""
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
 import torch
+from torch import nn
 
-# Global variables
+from embed_state import ACTION_SPACE_SIZE
+from model_data import OPTION_MEGA, OPTION_MOVE_SLOT, OPTION_TARGET
+from vocab import Vocab
 
-num_move_ids = 300
-num_target_ids = 16
-num_move_type_ids = 18
-move_base_embed_dim = 6
-move_target_embed_dim = 3
-move_type_embed_dim = 3
-static_move_latent_dim = 16
-
-num_ability_ids = 300
-num_item_ids = 300
-num_type_ids = 18
-ability_embed_dim = 4
-item_embed_dim = 4
-type_embed_dim = 4
-static_pokemon_latent_dim = 16
-
-team_preview_pokemon_latent_dim = 32
-
-dynamic_move_latent_dim = 32
-
-num_effect_ids = 20
-effect_embed_dim = 6
-effect_latent_dim = 8
-
-max_effects = 8
-dynamic_pokemon_latent_dim = 32
-
-in_game_pokemon_latent_dim = 64
-
-in_game_side_latent_dim = 16
-
-num_weather_ids = 4
-num_terrain_ids = 4
-weather_embed_dim = 4
-terrain_embed_dim = 4
-in_game_global_context_latent_dim = 256
-
-in_game_action_latent_dim = 128
-
-num_action_candidates = 30
+NEG = -1e9  # logit for masked options (finite so masked sums never produce NaN)
 
 
-class StaticMoveEncoder(torch.nn.Module):
-    def __init__(self):
+@dataclass
+class ModelConfig:
+    d_model: int = 128
+    id_dim: int = 16
+    heads: int = 4
+    layers: int = 3
+    ff_mult: int = 4
+    dropout: float = 0.1
+
+
+def mlp(in_dim: int, out_dim: int, hidden: int | None = None) -> nn.Sequential:
+    hidden = hidden or out_dim
+    return nn.Sequential(nn.Linear(in_dim, hidden), nn.GELU(), nn.Linear(hidden, out_dim))
+
+
+class FeatureEmbedding(nn.Module):
+    """Numeric feature row (normalized, fixed) + learned ID vector -> d_model. Code 0 -> zeros."""
+
+    def __init__(self, table: np.ndarray, cfg: ModelConfig):
         super().__init__()
+        self.register_buffer("table", torch.as_tensor(table, dtype=torch.float32), persistent=False)
+        self.ids = nn.Embedding(table.shape[0], cfg.id_dim, padding_idx=0)
+        self.net = mlp(table.shape[1] + cfg.id_dim, cfg.d_model)
 
-        # Embedders
-        self.move_base_embedder = torch.nn.Embedding(
-            num_move_ids, move_base_embed_dim, 0
-        )
-        self.move_target_embedder = torch.nn.Embedding(
-            num_target_ids, move_target_embed_dim, 0
-        )
-        self.move_type_embedder = torch.nn.Embedding(
-            num_move_type_ids, move_type_embed_dim, 0
-        )
-
-        # Feature concatenation
-        concat_dim = (
-            move_base_embed_dim
-            + move_target_embed_dim
-            + move_type_embed_dim
-            + 3  # power_scaled_by_120, accuracy_scaled_by_100, crit_ratio
-            + 3  # category_physical, category_special, category_status
-            + 1  # priority_scaled_by_4
-            + 1  # drain_or_recoil (positive if drain, negative if recoil)
-            + 2  # force_switch, self_switch
-        )
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 16),
-            torch.nn.ReLU(),
-            torch.nn.Linear(16, static_move_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(
-        self,
-        move_id: torch.Tensor,  # [Batch]
-        move_target_id: torch.Tensor,  # [Batch]
-        move_type_id: torch.Tensor,  # [Batch]
-        continuous_data: torch.Tensor,  # [Batch, 10]
-    ):
-        # Calculate latent vectors
-        move_base_latent = self.move_base_embedder(move_id)
-        move_target_latent = self.move_target_embedder(move_target_id)
-        move_type_latent = self.move_type_embedder(move_type_id)
-
-        # Concatenate inputs
-        x = torch.cat(
-            [move_base_latent, move_target_latent, move_type_latent, continuous_data],
-            dim=-1,
-        )
-
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x)
+    def forward(self, codes: torch.Tensor) -> torch.Tensor:
+        out = self.net(torch.cat([self.table[codes], self.ids(codes)], dim=-1))
+        return out * (codes != 0).unsqueeze(-1)
 
 
-class StaticPokemonEncoder(torch.nn.Module):
-    def __init__(self):
+class AttentionPool(nn.Module):
+    """Pools [..., N, d] to [..., d] with a learned query; masked entries are ignored
+    (an all-masked set pools to zeros)."""
+
+    def __init__(self, d: int):
         super().__init__()
+        self.query = nn.Parameter(torch.randn(d) / math.sqrt(d))
+        self.key = nn.Linear(d, d)
 
-        # Embedders
-        self.ability_embedder = torch.nn.Embedding(
-            num_ability_ids, ability_embed_dim, 0
-        )
-        self.item_embedder = torch.nn.Embedding(num_item_ids, item_embed_dim, 0)
-        self.type_embedder = torch.nn.Embedding(num_type_ids, type_embed_dim, 0)
-
-        # Feature concatenation:
-        concat_dim = (
-            ability_embed_dim
-            + item_embed_dim
-            + type_embed_dim
-            + 6  # Base stats scaled by 255
-            + 6  # Ability: 5 stat_multiplier (atk-spd, no hp), affects_priority
-            + 7  # Item: 5 stat_multiplier (atk-spd, no hp), hp_delta, is_consumable
-            + 1  # Weight scaled by 1000
-        )
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 32),
-            torch.nn.ReLU(),
-            torch.nn.Linear(32, static_pokemon_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(
-        self,
-        ability_id: torch.Tensor,  # [Batch]
-        item_id: torch.Tensor,  # [Batch]
-        type_1_id: torch.Tensor,  # [Batch]
-        type_2_id: torch.Tensor,  # [Batch]
-        continuous_data: torch.Tensor,  # [Batch, 20]
-    ):
-        # Calculate latent vectors
-        ability_latent = self.ability_embedder(ability_id)
-        item_latent = self.item_embedder(item_id)
-        type_1_latent = self.type_embedder(type_1_id)
-        type_2_latent = self.type_embedder(type_2_id)
-        type_latent = type_1_latent + type_2_latent
-
-        # Concatenate inputs
-        x = torch.cat(
-            [ability_latent, item_latent, type_latent, continuous_data], dim=-1
-        )
-
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x)
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        scores = (self.key(x) @ self.query) / math.sqrt(x.shape[-1])
+        scores = scores.masked_fill(~mask, NEG)
+        weights = torch.softmax(scores, dim=-1) * mask
+        return (weights.unsqueeze(-1) * x).sum(dim=-2)
 
 
-class TeamPreviewPokemonEncoder(torch.nn.Module):
-    def __init__(self):
+def _types_vector(emb: nn.Embedding, codes: torch.Tensor) -> torch.Tensor:
+    return emb(codes).sum(dim=-2)  # order of types doesn't matter; padding code 0 embeds to zeros
+
+
+class EntityEncoders(nn.Module):
+    """Shared encoders. `tables` are the normalized feature matrices (model_data.feature_tables)."""
+
+    def __init__(self, cfg: ModelConfig, vocabs: dict[str, Vocab], tables: dict[str, np.ndarray]):
         super().__init__()
+        d, i = cfg.d_model, cfg.id_dim
+        self.cfg = cfg
+        for name in ("moves", "abilities", "items", "effects", "statuses", "weathers", "terrains",
+                     "field_effects", "side_conditions"):  # fmt: skip
+            setattr(self, name, FeatureEmbedding(tables[name], cfg))
+        self.species = nn.Embedding(len(vocabs["species"]), i, padding_idx=0)
+        self.types = nn.Embedding(len(vocabs["types"]), i, padding_idx=0)
+        self.natures = nn.Embedding(len(vocabs["natures"]), i, padding_idx=0)
+        self.genders = nn.Embedding(len(vocabs["genders"]), i, padding_idx=0)
+        self.brought = nn.Embedding(len(vocabs["brought"]), i)
+        self.positions = nn.Embedding(len(vocabs["positions"]), i)
 
-        # Feature concatenation
-        concat_dim = static_pokemon_latent_dim + static_move_latent_dim
+        self.move_pool = AttentionPool(d)
+        # species, types, base stats (6), stat ranges (12), weight, ability
+        self.mega_form = mlp(i + i + 6 + 12 + 1 + d, d)
+        # species, types, base stats, stat ranges, nature mult (5), weight, level, nature, gender,
+        # ability, item, pooled moves, Mega form, Mega present
+        self.sheet = mlp(i + i + 6 + 12 + 5 + 1 + 1 + i + i + d + d + d + d + 1, d, 2 * d)
 
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 32),
-            torch.nn.ReLU(),
-            torch.nn.Linear(32, team_preview_pokemon_latent_dim),
-            torch.nn.ReLU(),
-        )
+        # move state: move vector, PP, PP known, max PP, last used, disabled
+        self.move_state = mlp(d + 5, d)
+        self.move_state_pool = AttentionPool(d)
+        self.effect = mlp(d + 1, d)  # effect vector + count
+        self.effect_pool = AttentionPool(d)
+        dynamic_in = (
+            i + i + 6 + 12 + 1  # form: species, types, base stats, stat ranges, is Mega
+            + d + d + 1  # ability, item, item lost
+            + 1 + d + 1 + 7  # HP, status, status counter, boosts
+            + d  # effects
+            + 4  # first turn, protect counter, must recharge, preparing
+            + d + d  # last move, move states
+        )  # fmt: skip
+        self.battle_pokemon = mlp(d + i + i + 2 + dynamic_in, d, 2 * d)
 
-    def forward(
-        self,
-        pokemon_latent: torch.Tensor,  # [Batch, static_pokemon_latent_dim]
-        move_latents: torch.Tensor,  # [Batch, 4, static_move_latent_dim]
-    ):
-        # Pool together move latents
-        pooled_move_latents = move_latents.mean(dim=1)
+        self.condition = mlp(d + 2, d)  # condition vector + turns + stacks
+        self.field_pool = AttentionPool(d)
+        self.side_pool = AttentionPool(d)
+        self.decision_types = nn.Embedding(len(vocabs["decision_types"]), i)
+        self.field = mlp(d + 1 + d + 1 + d + 1 + i + 4, d)  # weather, terrain, field effects, turn, type, ratings
+        self.side = mlp(d + 1, d)  # side conditions + Mega used
 
-        # Concatenate latents
-        x = torch.cat([pokemon_latent, pooled_move_latents], dim=-1)
+    # -- team sheets ---------------------------------------------------------------------
 
-        # Run latents through MLP
-        return self.encoder_mlp(x)
-
-
-class TeamPreviewModel(torch.nn.Module):
-    def __init__(
-        self,
-        static_pokemon_encoder: StaticPokemonEncoder,
-        static_move_encoder: StaticMoveEncoder,
-    ):
-        super().__init__()
-
-        self.static_pokemon_encoder = static_pokemon_encoder
-        self.static_move_encoder = static_move_encoder
-        self.tpp_encoder = TeamPreviewPokemonEncoder()
-
-        # Query generator
-        self.query_generator = torch.nn.Sequential(
-            torch.nn.Linear(team_preview_pokemon_latent_dim * 5, 64),
-            torch.nn.ReLU(),
-            torch.nn.Linear(64, team_preview_pokemon_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def encode_team_keys(
-        self,
-        pokemon_inputs: dict[str, torch.Tensor],
-        move_inputs: dict[str, torch.Tensor],
-    ) -> torch.Tensor:
-        batch_size = pokemon_inputs["ability_id"].shape[0]
-
-        # Reshape inputs so encoders can work in parallel
-        # [Batch, 6] -> [Batch * 6]
-        flat_ability_ids = pokemon_inputs["ability_id"].reshape(-1)
-        flat_item_ids = pokemon_inputs["item_id"].reshape(-1)
-        flat_type_1_ids = pokemon_inputs["type_1_id"].reshape(-1)
-        flat_type_2_ids = pokemon_inputs["type_2_id"].reshape(-1)
-        flat_pokemon_continuous_data = pokemon_inputs["continuous_data"].reshape(
-            -1, 20  # [Batch * 6, 20]
-        )
-
-        # [Batch, 6, 4] -> [Batch * 24]
-        flat_move_ids = move_inputs["move_id"].reshape(-1)
-        flat_move_target_ids = move_inputs["target_id"].reshape(-1)
-        flat_move_type_ids = move_inputs["type_id"].reshape(-1)
-        flat_move_continuous_data = move_inputs["continuous_data"].reshape(
-            -1, 10  # [Batch * 24, 10]
-        )
-
-        # Calculate latent vectors for pokemon
-        static_pokemon_latents_flat = self.static_pokemon_encoder(
-            flat_ability_ids,
-            flat_item_ids,
-            flat_type_1_ids,
-            flat_type_2_ids,
-            flat_pokemon_continuous_data,
-        )
-        static_move_latents_flat = self.static_move_encoder(
-            flat_move_ids,
-            flat_move_target_ids,
-            flat_move_type_ids,
-            flat_move_continuous_data,
-        )
-
-        # Resize latent vectors and run through tpp encoder
-        static_move_latents = static_move_latents_flat.reshape(batch_size * 6, 4, 16)
-        pokemon_keys = self.tpp_encoder(
-            static_pokemon_latents_flat, static_move_latents
-        )
-        return pokemon_keys.reshape(batch_size, 6, 32)
-
-    def generate_query(
-        self,
-        global_context: torch.Tensor,
-        team_keys: torch.Tensor,
-        selected_indices: list[int],
-    ) -> torch.Tensor:
-        batch_size = team_keys.shape[0]
-        embed_dim = team_keys.shape[-1]
-
-        # Get the list of selected keys
-        selected_embeddings = []
-        for idx in selected_indices:
-            # Keep all batches and embeddings, but only from the pokemon at slot idx
-            selected_embeddings.append(team_keys[:, idx, :])
-
-        # Pad the rest of key_embeddings with 0 arrays (no selected pokemon)
-        while len(selected_embeddings) < 3:
-            selected_embeddings.append(
-                torch.zeros(batch_size, embed_dim, device=team_keys.device)
+    def sheets(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (sheet vectors [B,2,6,d], move vectors [B,2,6,4,d], Mega form vectors [B,2,6,d])."""
+        moves = self.moves(b["sheet_moves"])
+        pooled_moves = self.move_pool(moves, b["sheet_moves"] != 0)
+        mega_present = b["sheet_mega_present"].float().unsqueeze(-1)
+        mega = self.mega_form(
+            torch.cat(
+                [
+                    self.species(b["sheet_mega_species"]),
+                    _types_vector(self.types, b["sheet_mega_types"]),
+                    b["sheet_mega_base_stats"],
+                    b["sheet_mega_stat_range"].flatten(-2),
+                    b["sheet_mega_weight"].unsqueeze(-1),
+                    self.abilities(b["sheet_mega_ability"]),
+                ],
+                dim=-1,
             )
-
-        # Concatenate all inputs into query
-        query_tensor = torch.cat(
-            [global_context, torch.cat(selected_embeddings, dim=-1)], dim=-1
+        ) * mega_present
+        sheet = self.sheet(
+            torch.cat(
+                [
+                    self.species(b["sheet_species"]),
+                    _types_vector(self.types, b["sheet_types"]),
+                    b["sheet_base_stats"],
+                    b["sheet_stat_range"].flatten(-2),
+                    b["sheet_nature_mult"],
+                    b["sheet_weight"].unsqueeze(-1),
+                    b["sheet_level"].unsqueeze(-1),
+                    self.natures(b["sheet_nature"]),
+                    self.genders(b["sheet_gender"]),
+                    self.abilities(b["sheet_ability"]),
+                    self.items(b["sheet_item"]),
+                    pooled_moves,
+                    mega,
+                    mega_present,
+                ],
+                dim=-1,
+            )
         )
-        return self.query_generator(query_tensor)
+        present = b["sheet_present"].float().unsqueeze(-1)
+        return sheet * present, moves, mega
 
-    def forward(
-        self,
-        p1_pokemon: dict[str, torch.Tensor],
-        p1_moves: dict[str, torch.Tensor],
-        p2_pokemon: dict[str, torch.Tensor],
-        p2_moves: dict[str, torch.Tensor],
-        p1_selected_indices: list[int],
-    ) -> torch.Tensor:
+    # -- battle state --------------------------------------------------------------------
 
-        # Calculate keys
-        p1_keys = self.encode_team_keys(p1_pokemon, p1_moves)
-        p2_keys = self.encode_team_keys(p2_pokemon, p2_moves)
-
-        # Create global context [Batch, 64]
-        global_context = torch.cat([p1_keys.mean(dim=1), p2_keys.mean(dim=1)], dim=-1)
-
-        # Get query
-        query = self.generate_query(global_context, p1_keys, p1_selected_indices)
-
-        # Calculate query-key alignment
-        # [Batch, 1, 32] * [Batch, 32, 6] -> [Batch, 6]
-        alignment = torch.bmm(query.unsqueeze(1), p1_keys.transpose(1, 2)).squeeze(1)
-
-        # Add a mask to previously selected indices
-        if p1_selected_indices:
-            mask = torch.zeros_like(alignment, dtype=bool)
-            for idx in p1_selected_indices:
-                mask[:, idx] = True
-            alignment = alignment.masked_fill(mask, -1e9)
-
-        # Finally, put alignment through a softmax layer
-        return torch.softmax(alignment, dim=-1)
-
-
-class DynamicMoveEncoder(torch.nn.Module):
-    def __init__(self, static_move_encoder: StaticMoveEncoder):
-        super().__init__()
-
-        self.static_move_encoder = static_move_encoder
-
-        # Feature concatenation
-        concat_dim = (
-            static_move_latent_dim + 3  # pp_fraction, is_last_used, is_disabled
-        )
-
-        # Encoder multi-layer-perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 32),
-            torch.nn.ReLU(),
-            torch.nn.Linear(32, dynamic_move_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(
-        self,
-        static_move_inputs: dict[str, torch.Tensor],
-        continuous_data: torch.Tensor,  # [Batch, 3]
-    ):
-        # Get static latent vector
-        static_latent = self.static_move_encoder(**static_move_inputs)
-
-        # Concatenate static and dynamic data
-        x = torch.cat([static_latent, continuous_data], dim=-1)
-
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x)
-
-
-class EffectEncoder(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        self.effect_embedder = torch.nn.Embedding(num_effect_ids, effect_embed_dim, 0)
-
-        # Feature concatenation
-        concat_dim = (
-            effect_embed_dim
-            + 1  # turns_remaining_scaled_by_5 (stays 1.0 for indefinite)
-            + 1  # prevents_switching
-            + 1  # hp_delta_per_turn (negative for damage, positive for healing)
-        )
-
-        # Encoder multi-layer-perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, effect_latent_dim), torch.nn.ReLU()
-        )
-
-    def forward(
-        self,
-        effect_id: torch.Tensor,  # [Batch]
-        continuous_data: torch.Tensor,  # [Batch, 3]
-    ):
-        # Calculate latent vector
-        effect_latent = self.effect_embedder(effect_id)
-
-        # Concatenate inputs
-        x = torch.cat([effect_latent, continuous_data], dim=-1)
-
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x)
-
-
-class DynamicPokemonEncoder(torch.nn.Module):
-    def __init__(
-        self,
-        static_pokemon_encoder: StaticPokemonEncoder,
-    ):
-        super().__init__()
-
-        self.static_pokemon_encoder = static_pokemon_encoder
-        self.effect_encoder = EffectEncoder()
-
-        # Feature concatenation
-        concat_dim = (
-            static_pokemon_latent_dim
-            + effect_latent_dim
-            + 1  # hp_fraction
-            + 1  # status_hp_delta
-            + 1  # status_atk_multiplier (0.5 for burn, 1 otherwise)
-            + 1  # status_frz_turns_scaled_by_3 (starting at 1, counting down)
-            + 1  # status_slp_turns_scaled_by_3 (starting at 1, counting down)
-            + 1  # status_badly_poisoned_turns_scaled_by_4
-            + 1  # status_chance_to_not_act (paralysis)
-            + 1  # status_spe_multiplier (0.5 for paralysis, 1 otherwise)
-            + 7  # accuracy_boosts_scaled_by_6 through speed_boosts_scaled_by_6
-            + 1  # first_turn
-            + 1  # protect_counter_scaled_by_4
-            + 1  # must_recharge
-            + 1  # preparing
-        )
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 32),
-            torch.nn.ReLU(),
-            torch.nn.Linear(32, dynamic_pokemon_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def effects_sum_pool(
-        self,
-        effect_ids: torch.Tensor,  # [Batch, max_effects] (0 = empty)
-        effect_latents: torch.Tensor,  # [Batch, max_effects, effect_latent_dim]
-    ):
-        # Create boolean 0 masks for empty effects, sum the rest
-        effect_mask = (effect_ids != 0).unsqueeze(-1)
-        masked_latents = effect_latents * effect_mask
-        return masked_latents.sum(dim=1)  # [Batch, effect_latent_dim]
-
-    def forward(
-        self,
-        static_pokemon_inputs: dict[str, torch.Tensor],
-        effect_inputs: dict[
-            str, torch.Tensor
-        ],  # {effect_id: [Batch, max_effects], continuous_data: [Batch, max_effects, 3]}
-        continuous_data: torch.Tensor,  # [Batch, 19]
-    ):
-        batch_size = continuous_data.shape[0]
-
-        # Get static pokemon latent vectors
-        static_pokemon_latent = self.static_pokemon_encoder(**static_pokemon_inputs)
-
-        # Get effect latent vector by flattening then summing effects
-        effect_ids = effect_inputs["effect_id"]
-        effect_cont = effect_inputs["continuous_data"]
-        effect_ids_flat = effect_ids.reshape(-1)
-        effect_cont_flat = effect_cont.reshape(-1, 3)
-        effect_latents_flat = self.effect_encoder(effect_ids_flat, effect_cont_flat)
-
-        effect_latents = effect_latents_flat.reshape(
-            batch_size, max_effects, effect_latent_dim
-        )
-        pooled_effect_latents = self.effects_sum_pool(effect_ids, effect_latents)
-
-        # Concatenate inputs
-        x = torch.cat(
-            [static_pokemon_latent, pooled_effect_latents, continuous_data], dim=-1
-        )
-
-        # Calculate whether pokemon is alive
-        is_alive = (continuous_data[:, 0] > 0).float().reshape(-1, 1)
-
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x) * is_alive
-
-
-class InGamePokemonEncoder(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        # Feature concatenation
-        concat_dim = dynamic_move_latent_dim + dynamic_move_latent_dim
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 64),
-            torch.nn.ReLU(),
-            torch.nn.Linear(64, in_game_pokemon_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(
-        self,
-        pokemon_latent: torch.Tensor,  # [Batch, dynamic_pokemon_latent_dim]
-        move_latents: torch.Tensor,  # [Batch, 4, dynamic_move_latent_dim]
-        is_alive: torch.Tensor,  # [Batch, 1] (1 if alive, else 0)
-    ):
-        # Pool together move latents
-        pooled_move_latents = move_latents.mean(dim=1)
-
-        # Concatenate latents
-        x = torch.cat([pokemon_latent, pooled_move_latents], dim=-1)
-
-        # Run latents through MLP
-        return self.encoder_mlp(x) * is_alive
-
-
-class InGameSideEncoder(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        # Input dimension
-        input_dim = (
-            1  # gimmick_mega_used
-            + 6  # conditions: unknown, spikes, stealth_rock, sticky_web, toxic_spikes_1_stack/2_stack
-            + 10  # condition_turns_active_scaled_by_8:
-            # aurora_veil, light_screen, reflect
-            # fire_pledge, grass_pledge, water_pledge
-            # lucky_chant, mist, safeguard, tailwind
-        )
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(input_dim, 16),
-            torch.nn.ReLU(),
-            torch.nn.Linear(16, in_game_side_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(self, continuous_data: torch.Tensor):  # [Batch, 17]
-        return self.encoder_mlp(continuous_data)
-
-
-class InGameGlobalContextEncoder(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        self.weather_embedder = torch.nn.Embedding(
-            num_weather_ids, weather_embed_dim, 0
-        )
-        self.terrain_embedder = torch.nn.Embedding(
-            num_terrain_ids, terrain_embed_dim, 0
-        )
-
-        # Feature concatenation
-        concat_dim = (
-            in_game_pokemon_latent_dim  # p1_active_pokemon_pooled
-            + in_game_pokemon_latent_dim  # p1_bench_pokemon_pooled
-            + in_game_side_latent_dim  # p1_side
-            + in_game_pokemon_latent_dim  # p2_active_pokemon_pooled
-            + in_game_pokemon_latent_dim  # p2_bench_pokemon_pooled
-            + in_game_side_latent_dim  # p2_side
-            + weather_embed_dim
-            + terrain_embed_dim
-            + 1  # weather_turns_active_scaled_by_5
-            + 1  # terrains_turns_active_scaled_by_5
-            + 3  # rooms_turns_active_scaled_by_5: wonder, trick, magic
-            + 1  # gravity_turns_active_scaled_by_5
-        )
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 256),
-            torch.nn.ReLU(),
-            torch.nn.Linear(256, 256),
-            torch.nn.ReLU(),
-            torch.nn.Linear(256, in_game_global_context_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(
-        self,
-        p1_active_pokemon_latents: torch.Tensor,  # [Batch, 2, in_game_pokemon_latent_dim]
-        p1_bench_pokemon_latents: torch.Tensor,  # [Batch, 2, in_game_pokemon_latent_dim]
-        p1_side_latent: torch.Tensor,  # [Batch, in_game_side_latent_dim]
-        p2_active_pokemon_latents: torch.Tensor,  # [Batch, 2, in_game_pokemon_latent_dim]
-        p2_bench_pokemon_latents: torch.Tensor,  # [Batch, 2, in_game_pokemon_latent_dim]
-        p2_side_latent: torch.Tensor,  # [Batch, in_game_side_latent_dim]
-        weather_id: torch.Tensor,  # [Batch]
-        terrain_id: torch.Tensor,  # [Batch]
-        continuous_data: torch.Tensor,  # [Batch, 6]
-    ):
-        # Pool pokemon latents
-        p1_active_pooled = p1_active_pokemon_latents.sum(
-            dim=1
-        )  # [Batch, in_game_pokemon_latent_dim]
-        p1_bench_pooled = p1_bench_pokemon_latents.sum(
-            dim=1
-        )  # [Batch, in_game_pokemon_latent_dim]
-
-        p2_active_pooled = p2_active_pokemon_latents.sum(
-            dim=1
-        )  # [Batch, in_game_pokemon_latent_dim]
-        p2_bench_pooled = p2_bench_pokemon_latents.sum(
-            dim=1
-        )  # [Batch, in_game_pokemon_latent_dim]
-
-        # Calculate latent vectors
-        weather_latent = self.weather_embedder(weather_id)
-        terrain_latent = self.terrain_embedder(terrain_id)
-
-        # Concatenate inputs
-        x = torch.cat(
+    def battle_pokemon_tokens(self, b: dict, sheet: torch.Tensor, moves: torch.Tensor):
+        """Returns (Pokemon tokens [B,2,6,d], move-state vectors [B,2,6,4,d])."""
+        f = lambda name: b[name].float().unsqueeze(-1)
+        move_state = self.move_state(
+            torch.cat(
+                [
+                    moves,
+                    b["move_pp"].unsqueeze(-1),
+                    b["move_pp_known"].float().unsqueeze(-1),
+                    b["move_max_pp"].unsqueeze(-1),
+                    b["move_last_used"].float().unsqueeze(-1),
+                    b["move_disabled"].float().unsqueeze(-1),
+                ],
+                dim=-1,
+            )
+        ) * (b["sheet_moves"] != 0).unsqueeze(-1)
+        effects = self.effect(torch.cat([self.effects(b["effects"]), b["effect_counts"].unsqueeze(-1)], dim=-1))
+        dynamic = torch.cat(
             [
-                p1_active_pooled,
-                p1_bench_pooled,
-                p1_side_latent,
-                p2_active_pooled,
-                p2_bench_pooled,
-                p2_side_latent,
-                weather_latent,
-                terrain_latent,
-                continuous_data,
+                self.species(b["species"]),
+                _types_vector(self.types, b["types"]),
+                b["base_stats"],
+                b["stat_range"].flatten(-2),
+                f("is_mega"),
+                self.abilities(b["ability"]),
+                self.items(b["item"]),
+                f("item_lost"),
+                b["hp_percent"].unsqueeze(-1),
+                self.statuses(b["status"]),
+                b["status_counter"].unsqueeze(-1),
+                b["boosts"],
+                self.effect_pool(effects, b["effects"] != 0),
+                f("first_turn"),
+                b["protect_counter"].unsqueeze(-1),
+                f("must_recharge"),
+                f("preparing"),
+                self.moves(b["last_move"]),
+                self.move_state_pool(move_state, b["sheet_moves"] != 0),
+            ],
+            dim=-1,
+        ) * f("known")
+        tokens = self.battle_pokemon(
+            torch.cat(
+                [sheet, self.brought(b["brought"]), self.positions(b["position"]), f("revealed"), f("known"), dynamic],
+                dim=-1,
+            )
+        )
+        return tokens * b["sheet_present"].float().unsqueeze(-1), move_state
+
+    def _conditions(self, emb: FeatureEmbedding, codes, turns, stacks=None) -> torch.Tensor:
+        stacks = torch.zeros_like(turns) if stacks is None else stacks
+        vec = self.condition(torch.cat([emb(codes), turns.unsqueeze(-1), stacks.unsqueeze(-1)], dim=-1))
+        return vec * (codes != 0).unsqueeze(-1)
+
+    def field_token(self, b: dict) -> torch.Tensor:
+        weather = self._conditions(self.weathers, b["weather"], b["weather_turns"])
+        terrain = self._conditions(self.terrains, b["terrain"], b["terrain_turns"])
+        effects = self._conditions(self.field_effects, b["field_effects"], b["field_effect_turns"])
+        return self.field(
+            torch.cat(
+                [
+                    weather,
+                    (b["weather"] != 0).float().unsqueeze(-1),
+                    terrain,
+                    (b["terrain"] != 0).float().unsqueeze(-1),
+                    self.field_pool(effects, b["field_effects"] != 0),
+                    b["turn"].unsqueeze(-1),
+                    self.decision_types(b["type"]),
+                    b["rating"],
+                    b["rating_known"],
+                ],
+                dim=-1,
+            )
+        )
+
+    def side_tokens(self, b: dict) -> torch.Tensor:
+        conds = self._conditions(
+            self.side_conditions, b["side_conditions"], b["side_condition_turns"], b["side_condition_stacks"]
+        )
+        pooled = self.side_pool(conds, b["side_conditions"] != 0)
+        return self.side(torch.cat([pooled, b["mega_used"].float().unsqueeze(-1)], dim=-1))
+
+
+class Trunk(nn.Module):
+    """Transformer encoder over a token sequence, with a padding mask."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        layer = nn.TransformerEncoderLayer(
+            cfg.d_model, cfg.heads, cfg.ff_mult * cfg.d_model, cfg.dropout, activation="gelu", batch_first=True, norm_first=True
+        )
+        self.encoder = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(cfg.d_model)
+
+    def forward(self, tokens: torch.Tensor, padding: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.encoder(tokens, src_key_padding_mask=padding))
+
+
+class PointerHead(nn.Module):
+    """Scores candidate vectors against a query built from context vectors."""
+
+    def __init__(self, d: int, context_vectors: int):
+        super().__init__()
+        self.query = mlp(context_vectors * d, d)
+        self.key = nn.Linear(d, d)
+
+    def forward(self, context: list[torch.Tensor], candidates: torch.Tensor, allowed: torch.Tensor) -> torch.Tensor:
+        """context: tensors [..., d]; candidates [..., N, d] (or broadcastable); allowed [..., N]."""
+        q = self.query(torch.cat(context, dim=-1))
+        logits = (self.key(candidates) * q.unsqueeze(-2)).sum(-1) / math.sqrt(q.shape[-1])
+        return logits.masked_fill(~allowed, NEG)
+
+
+def _small_embedding(n: int, d: int) -> nn.Embedding:
+    """Position-style embedding started small, so it doesn't drown out the content it is added to."""
+    emb = nn.Embedding(n, d)
+    nn.init.normal_(emb.weight, std=0.02)
+    return emb
+
+
+def _gather_slot(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """x [B, 6, d], index [B] (clamped to 0..5) -> [B, d]."""
+    return x[torch.arange(x.shape[0], device=x.device), index.clamp(min=0)]
+
+
+# ---------------------------------------------------------------------------
+# Team preview
+# ---------------------------------------------------------------------------
+
+
+class TeamPreviewNet(nn.Module):
+    def __init__(self, cfg: ModelConfig, encoders: EntityEncoders):
+        super().__init__()
+        d = cfg.d_model
+        self.encoders = encoders
+        self.summary = nn.Parameter(torch.randn(d) * 0.02)
+        self.context = mlp(4, d)  # ratings + known flags
+        self.side_emb = _small_embedding(2, d)
+        self.token_norm = nn.LayerNorm(d)  # content tokens are normalized before embeddings are added
+        self.trunk = Trunk(cfg)
+        # per side (0 = POV player, 1 = opponent): lead a, lead b | a, back 1 | leads, back 2 | leads, back 1
+        self.heads = nn.ModuleList(
+            nn.ModuleDict(
+                {
+                    "lead_a": PointerHead(d, 1),
+                    "lead_b": PointerHead(d, 2),
+                    "back_1": PointerHead(d, 3),
+                    "back_2": PointerHead(d, 4),
+                }
+            )
+            for _ in range(2)
+        )
+        self.value = mlp(d, 1)
+
+    def encode(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns (summary [B,d], Pokemon outputs [B,2,6,d])."""
+        sheet, _, _ = self.encoders.sheets(b)
+        B = sheet.shape[0]
+        mons = self.token_norm(sheet) + self.side_emb.weight[None, :, None, :]
+        context = self.token_norm(self.context(torch.cat([b["rating"], b["rating_known"]], dim=-1)))
+        tokens = torch.cat([self.summary.expand(B, 1, -1), context.unsqueeze(1), mons.reshape(B, 12, -1)], dim=1)
+        padding = torch.cat(
+            [torch.zeros(B, 2, dtype=torch.bool, device=sheet.device), (b["sheet_present"] == 0).reshape(B, 12)], dim=1
+        )
+        out = self.trunk(tokens, padding)
+        return out[:, 0], out[:, 2:].reshape(B, 2, 6, -1)
+
+    def forward(self, b: dict) -> dict[str, torch.Tensor]:
+        """Logits for every pick, for both sides. Conditional picks are computed for every
+        possible earlier pick so the loss can sum over unordered / partly known labels:
+        lead_a [B,6], lead_b [B,6(a),6], back_1 [B,6], back_2 [B,6(first),6] (back conditioned on
+        the labelled leads: teacher forcing). Also value [B]."""
+        summary, mons = self.encode(b)
+        out = {"value": self.value(summary).squeeze(-1)}
+        eye = torch.eye(6, dtype=torch.bool, device=summary.device)
+        for side, prefix in ((0, ""), (1, "opp_")):
+            heads, cand = self.heads[side], mons[:, side]
+            present = b["sheet_present"][:, side] == 1
+            s = summary.unsqueeze(1).expand(-1, 6, -1)
+            lead_a = heads["lead_a"]([summary], cand, present)
+            lead_b = heads["lead_b"]([s, cand], cand.unsqueeze(1), present.unsqueeze(1) & ~eye)
+            leads = b[f"{prefix}tp_leads"]
+            la, lb = _gather_slot(cand, leads[:, 0]), _gather_slot(cand, leads[:, 1])
+            chosen = torch.zeros_like(present)
+            for k in (0, 1):
+                chosen |= torch.nn.functional.one_hot(leads[:, k].clamp(min=0), 6).bool() & (leads[:, k:k+1] >= 0)
+            back_1 = heads["back_1"]([summary, la, lb], cand, present & ~chosen)
+            la6, lb6 = la.unsqueeze(1).expand(-1, 6, -1), lb.unsqueeze(1).expand(-1, 6, -1)
+            back_2 = heads["back_2"]([s, la6, lb6, cand], cand.unsqueeze(1), (present & ~chosen).unsqueeze(1) & ~eye)
+            out.update({f"{prefix}lead_a": lead_a, f"{prefix}lead_b": lead_b, f"{prefix}back_1": back_1, f"{prefix}back_2": back_2})
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Battle
+# ---------------------------------------------------------------------------
+
+
+class PolicyHead(nn.Module):
+    """Builds the 47 option vectors for each active slot of one side and scores them."""
+
+    def __init__(self, d: int):
+        super().__init__()
+        self.pass_vec = nn.Parameter(torch.randn(d) / math.sqrt(d))
+        self.no_target = nn.Parameter(torch.randn(d) / math.sqrt(d))
+        self.target_pos = nn.Embedding(5, d)  # target -2..2
+        self.move_option = mlp(5 * d + 1, d, 2 * d)  # actor, move state, target, target position, Mega vector, Mega flag
+        self.start_partner = nn.Parameter(torch.randn(d) / math.sqrt(d))  # slot a: no partner choice yet
+        self.unknown_partner = nn.Parameter(torch.randn(d) / math.sqrt(d))  # slot a's choice unknown
+        self.query = mlp(3 * d, d)
+        self.key = nn.Linear(d, d)
+        self.register_buffer("opt_slot", torch.as_tensor(OPTION_MOVE_SLOT[7:]), persistent=False)
+        self.register_buffer("opt_target", torch.as_tensor(OPTION_TARGET[7:]), persistent=False)
+        self.register_buffer("opt_mega", torch.as_tensor(OPTION_MEGA[7:], dtype=torch.float32), persistent=False)
+
+    def options(self, own, actor_vec, moves, mega_vec, targets, has_actor) -> torch.Tensor:
+        """Option vectors [B, 47, d] for one slot: pass, switch to each of the side's 6 Pokemon
+        (own: trunk outputs [B,6,d]), and the 40 move options built from the acting Pokemon
+        (actor_vec [B,d]), its move states (moves [B,4,d]), its Mega form (mega_vec [B,d]) and
+        the target vectors (targets [B,5,d] for target -2..2). has_actor [B]."""
+        B, d = own.shape[0], own.shape[-1]
+        n = len(self.opt_slot)  # 40 move options
+        mega_flag = self.opt_mega.view(1, n, 1).expand(B, -1, -1)
+        move_inputs = torch.cat(
+            [
+                actor_vec.unsqueeze(1).expand(-1, n, -1),
+                moves[:, self.opt_slot],
+                targets[:, self.opt_target + 2],
+                self.target_pos(self.opt_target + 2).unsqueeze(0).expand(B, -1, -1),
+                mega_vec.unsqueeze(1) * mega_flag,
+                mega_flag,
             ],
             dim=-1,
         )
+        move_options = self.move_option(move_inputs) * has_actor.view(B, 1, 1)
+        return torch.cat([self.pass_vec.expand(B, 1, d), own, move_options], dim=1)
 
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x)
+    def score(self, summary, actor_vec, partner_vec, options, legal) -> torch.Tensor:
+        q = self.query(torch.cat([summary, actor_vec, partner_vec], dim=-1))
+        logits = (self.key(options) * q.unsqueeze(1)).sum(-1) / math.sqrt(q.shape[-1])
+        return logits.masked_fill(~legal, NEG)
 
 
-class InGameActionEncoder(torch.nn.Module):
-    def __init__(self):
+class BattleNet(nn.Module):
+    def __init__(self, cfg: ModelConfig, encoders: EntityEncoders, vocabs: dict[str, Vocab]):
         super().__init__()
+        d = cfg.d_model
+        self.encoders = encoders
+        self.active_codes = (vocabs["positions"].code("active_a"), vocabs["positions"].code("active_b"))
+        self.summary = nn.Parameter(torch.randn(d) * 0.02)
+        self.token_type = _small_embedding(4, d)  # summary, field, side, Pokemon
+        self.side_emb = _small_embedding(2, d)
+        self.token_norm = nn.LayerNorm(d)  # content tokens are normalized before embeddings are added
+        self.trunk = Trunk(cfg)
+        self.policy = nn.ModuleList([PolicyHead(d), PolicyHead(d)])  # POV player, opponent
+        self.value = mlp(d, 1)
+        self.belief = mlp(2 * d, 1)
 
-        # Feature concatenation
-        move_concat_dim = (
-            dynamic_move_latent_dim  # if using move, selected_move_latent
-            + in_game_pokemon_latent_dim  # if targeting p1 pokemon, p1_targets_pooled
-            + in_game_pokemon_latent_dim  # if targeting p2 pokemon, p2_targets_pooled
-            + static_pokemon_latent_dim  # if mega, mega_evolution_latent
+    def encode(self, b: dict):
+        enc = self.encoders
+        sheet, moves, mega = enc.sheets(b)
+        mon_tokens, move_states = enc.battle_pokemon_tokens(b, sheet, moves)
+        B = sheet.shape[0]
+        mons = self.token_norm(mon_tokens) + self.side_emb.weight[None, :, None, :] + self.token_type.weight[3]
+        sides = self.token_norm(enc.side_tokens(b)) + self.side_emb.weight.unsqueeze(0) + self.token_type.weight[2]
+        field = self.token_norm(enc.field_token(b)) + self.token_type.weight[1]
+        tokens = torch.cat(
+            [(self.summary + self.token_type.weight[0]).expand(B, 1, -1), field.unsqueeze(1), sides, mons.reshape(B, 12, -1)],
+            dim=1,
         )
-
-        # Encoder multi-layer perceptrons
-        self.move_mlp = torch.nn.Sequential(
-            torch.nn.Linear(move_concat_dim, 128),
-            torch.nn.ReLU(),
-            torch.nn.Linear(128, in_game_action_latent_dim),
-            torch.nn.ReLU(),
+        padding = torch.cat(
+            [torch.zeros(B, 4, dtype=torch.bool, device=sheet.device), (b["sheet_present"] == 0).reshape(B, 12)], dim=1
         )
-        self.switch_mlp = torch.nn.Sequential(
-            torch.nn.Linear(in_game_pokemon_latent_dim, 128),
-            torch.nn.ReLU(),
-            torch.nn.Linear(128, in_game_action_latent_dim),
-            torch.nn.ReLU(),
-        )
+        out = self.trunk(tokens, padding)
+        return out[:, 0], out[:, 4:].reshape(B, 2, 6, -1), move_states, mega
 
-    def encode_move(
-        self,
-        move_latent: torch.Tensor,  # [Batch, dynamic_move_latent_dim]
-        p1_active_latents: torch.Tensor,  # [Batch, 2, in_game_pokemon_latent_dim]
-        p1_targets: torch.Tensor,  # [Batch, 2] (1 if targeting slot, else 0)
-        p2_active_latents: torch.Tensor,  # [Batch, 2, in_game_pokemon_latent_dim]
-        p2_targets: torch.Tensor,  # [Batch, 2] (1 if targeting slot, else 0)
-        mega_evolution_latent: torch.Tensor,  # [Batch, static_pokemon_latent_dim]
-    ):
-        # Pool targets
-        p1_targets_pooled = (p1_active_latents * p1_targets.unsqueeze(-1)).sum(dim=1)
-        p2_targets_pooled = (p2_active_latents * p2_targets.unsqueeze(-1)).sum(dim=1)
+    def _actors(self, position: torch.Tensor, side: int):
+        """Team-sheet index of the Pokemon in slot a and slot b of a side, and whether there is one."""
+        found = [(position[:, side] == code) for code in self.active_codes]
+        return [f.float().argmax(-1) for f in found], [f.any(-1) for f in found]
 
-        # Concatenate inputs
-        x = torch.cat(
-            [move_latent, p1_targets_pooled, p2_targets_pooled, mega_evolution_latent],
-            dim=-1,
-        )
-
-        # Run concatenated inputs through MLP
-        return self.move_mlp(x)
-
-    def encode_switch(
-        self,
-        switch_latent: torch.Tensor,  # [Batch, in_game_pokemon_latent_dim]
-    ):
-        # Run inputs through MLP
-        return self.switch_mlp(switch_latent)
-
-
-class InGameActionQueryGenerator(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        # Feature concatenation
-        concat_dim = (
-            in_game_global_context_latent_dim
-            + in_game_pokemon_latent_dim  # current_pokemon
-            + in_game_action_latent_dim  # partner action, if any
-        )
-
-        # Encoder multi-layer perceptron
-        self.encoder_mlp = torch.nn.Sequential(
-            torch.nn.Linear(concat_dim, 256),
-            torch.nn.ReLU(),
-            torch.nn.Linear(256, in_game_action_latent_dim),
-            torch.nn.ReLU(),
-        )
-
-    def forward(
-        self,
-        global_context: torch.Tensor,  # [Batch, in_game_global_context_latent_dim]
-        current_pokemon: torch.Tensor,  # [Batch, in_game_pokemon_latent_dim]
-        partner_action: torch.Tensor = None,  # [Batch, in_game_action_latent_dim]
-    ):
-        batch_size = global_context.shape[0]
-
-        # Pad partner_action with zeros if None (1st pokemon)
-        if partner_action is None:
-            partner_action = torch.zeros(
-                batch_size, in_game_action_latent_dim, device=global_context.device
+    def forward(self, b: dict, partner_override: dict | None = None) -> dict[str, torch.Tensor]:
+        """Policy logits [B,2,47] for the POV player ('policy') and the opponent ('opp_policy'),
+        value logit [B], belief logits [B,6]. Slot b is conditioned on slot a's labelled option
+        (teacher forcing); pass partner_override={"": idx, "opp_": idx} to condition on chosen
+        options instead (e.g. during play)."""
+        summary, mons, move_states, mega = self.encode(b)
+        out = {"value": self.value(summary).squeeze(-1)}
+        for side, prefix in ((0, ""), (1, "opp_")):
+            head = self.policy[side]
+            B = summary.shape[0]
+            rows = torch.arange(B, device=summary.device)
+            own = mons[:, side]
+            actors, has_actor = self._actors(b["position"], side)
+            other_actors, other_has = self._actors(b["position"], 1 - side)
+            active = lambda m, idx, has: m[rows, idx] * has.unsqueeze(-1)  # zeros for an empty slot
+            # targets relative to this side: -2 / -1 own slot b / a, 0 none, 1 / 2 other side slot a / b
+            targets = torch.stack(
+                [
+                    active(own, actors[1], has_actor[1]),
+                    active(own, actors[0], has_actor[0]),
+                    head.no_target.expand(B, -1),
+                    active(mons[:, 1 - side], other_actors[0], other_has[0]),
+                    active(mons[:, 1 - side], other_actors[1], other_has[1]),
+                ],
+                dim=1,
             )
 
-        # Concatenate inputs
-        x = torch.cat([global_context, current_pokemon, partner_action], dim=-1)
+            def slot_options(slot: int):
+                actor_vec = active(own, actors[slot], has_actor[slot])
+                options = head.options(
+                    own,
+                    actor_vec,
+                    move_states[:, side][rows, actors[slot]],
+                    mega[:, side][rows, actors[slot]],
+                    targets,
+                    has_actor[slot],
+                )
+                return actor_vec, options
 
-        # Run concatenated inputs through MLP
-        return self.encoder_mlp(x)
+            legal = b[f"{prefix}legal"]
+            actor_a, options_a = slot_options(0)
+            logits_a = head.score(summary, actor_a, head.start_partner.expand(B, -1), options_a, legal[:, 0])
+            actor_b, options_b = slot_options(1)
+            partner_index = (partner_override or {}).get(prefix, b[f"{prefix}partner_index"])
+            known = (partner_index >= 0).unsqueeze(-1)
+            chosen = options_a[rows, partner_index.clamp(min=0)]
+            partner_b = torch.where(known, chosen, head.unknown_partner.expand_as(chosen))
+            logits_b = head.score(summary, actor_b, partner_b, options_b, legal[:, 1])
+            out[f"{prefix}policy"] = torch.stack([logits_a, logits_b], dim=1)
 
-
-# Testing
-
-
-def test_team_preview_model():
-
-    static_pokemon_encoder = StaticPokemonEncoder()
-    static_move_encoder = StaticMoveEncoder()
-    team_preview_model = TeamPreviewModel(static_pokemon_encoder, static_move_encoder)
-
-    batch_size = 1
-    team_preview_model.eval()
-    dummy_p1_pokemon_data = {
-        "ability_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "item_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "type_1_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "type_2_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "continuous_data": torch.zeros((batch_size, 6, 20), dtype=torch.float32),
-    }
-    dummy_p1_move_data = {
-        "move_id": torch.zeros((batch_size, 6, 4), dtype=torch.long),
-        "target_id": torch.zeros((batch_size, 6, 4), dtype=torch.long),
-        "type_id": torch.zeros((batch_size, 6, 4), dtype=torch.long),
-        "continuous_data": torch.zeros((batch_size, 6, 4, 10), dtype=torch.float32),
-    }
-    dummy_p2_pokemon_data = {
-        "ability_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "item_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "type_1_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "type_2_id": torch.zeros((batch_size, 6), dtype=torch.long),
-        "continuous_data": torch.zeros((batch_size, 6, 20), dtype=torch.float32),
-    }
-    dummy_p2_move_data = {
-        "move_id": torch.zeros((batch_size, 6, 4), dtype=torch.long),
-        "target_id": torch.zeros((batch_size, 6, 4), dtype=torch.long),
-        "type_id": torch.zeros((batch_size, 6, 4), dtype=torch.long),
-        "continuous_data": torch.zeros((batch_size, 6, 4, 10), dtype=torch.float32),
-    }
-    selected_indices = [0, 4]
-
-    dummy_inputs = (
-        dummy_p1_pokemon_data,
-        dummy_p1_move_data,
-        dummy_p2_pokemon_data,
-        dummy_p2_move_data,
-        selected_indices,
-    )
-
-    summary(
-        team_preview_model,
-        input_data=dummy_inputs,
-        col_names=["input_size", "output_size", "num_params"],
-        row_settings=["var_names"],
-        col_width=20,
-    )
-
-    onnx_data_path = "team_preview.onnx"
-    torch.onnx.export(
-        team_preview_model,
-        dummy_inputs,
-        onnx_data_path,
-        input_names=[
-            "p1_pokemon",
-            "p1_moves",
-            "p2_pokemon",
-            "p2_moves",
-            "selected_indices",
-        ],
-        output_names=["pick_probabilities"],
-    )
+        opp = mons[:, 1]
+        out["belief"] = self.belief(torch.cat([opp, summary.unsqueeze(1).expand_as(opp)], dim=-1)).squeeze(-1)
+        return out
 
 
-test_team_preview_model()
+def build_models(cfg: ModelConfig, vocabs: dict[str, Vocab], tables: dict[str, np.ndarray]):
+    """Team preview and battle networks sharing one set of entity encoders."""
+    encoders = EntityEncoders(cfg, vocabs, tables)
+    return TeamPreviewNet(cfg, encoders), BattleNet(cfg, encoders, vocabs)

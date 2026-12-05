@@ -131,6 +131,7 @@ class LogReader(Player):
         record = {
             "battle_id": replay_id,
             "set_id": self._set_id(log, replay_id),
+            "format": tag.split("-")[-2],
             "pov": pov,
             "ratings": self._ratings(log, pov),
             "team_sheets": {"self": ctx.own_sheet, "opponent": ctx.opp_sheet},

@@ -254,6 +254,19 @@ class BattleContext:
         return [m["id"] for m in sheet[mons.index(mon)]["moves"]]
 
 
+def showdown_hp_percent(mon: Pokemon) -> int:
+    """HP as Showdown shows it to spectators in Gen 9: ceil(100 * hp / max), and 99 rather than
+    100 when not at full HP (sim/pokemon.ts getHealth). Replays only contain this value, so live
+    play (where the player sees its own exact HP) is converted to it as well."""
+    hp, max_hp = mon.current_hp or 0, mon.max_hp or 0
+    if max_hp <= 0 or hp <= 0:
+        return 0
+    if max_hp == 100:  # already a percentage (opponents, replays)
+        return hp
+    percent = -(-100 * hp // max_hp)
+    return 99 if percent == 100 and hp < max_hp else percent
+
+
 def _effects(mon: Pokemon) -> list[dict]:
     """Active volatile effects. 'count' is poke-env's counter: turns active for
     turn-counted effects, times applied for action-counted ones, otherwise 0."""
@@ -286,7 +299,7 @@ def pokemon_dynamic(mon: Pokemon, ctx: BattleContext, own: bool) -> dict:
         "ability": temp_ability or mon.ability,
         "item": mon.item or None,
         "item_lost": bool(sheet["item"]) and not mon.item,
-        "hp_percent": round(mon.current_hp_fraction * 100),
+        "hp_percent": showdown_hp_percent(mon),
         "status": mon.status.name.lower() if mon.status else None,
         "status_counter": mon.status_counter,
         "boosts": dict(mon.boosts),

@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "showdown-local",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["showdown-server/pokemon-showdown", "start", "--no-security", "8000"],
+      "port": 8000
+    }
+  ]
+}

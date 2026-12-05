@@ -131,6 +131,23 @@ Forfeits need no special case: `battle_won` is already 0 for the player who forf
 4. Per-column mean/std from the training split in `data/dataset/stats/`.
 5. Train / validation / test split, 90 / 5 / 5 by best-of-3 set (`battle_split`).
 
+## Code
+
+| File | Contents |
+|---|---|
+| `src/python/model_data.py` | `ShardedDataset`: split rows, normalized batches (`battle_batch`, `team_preview_batch`), label sets for full / partial labels, belief labels; `feature_tables` (normalized feature matrices) |
+| `src/python/models.py` | `ModelConfig`, `EntityEncoders`, `TeamPreviewNet`, `BattleNet`, `build_models` |
+| `src/python/losses.py` | `battle_losses`, `team_preview_losses`, `total` |
+
+Implementation notes:
+- Content tokens go through a LayerNorm before the (small-initialized) side / token-type embeddings
+  are added; without it the embeddings drowned out the per-example content and the value heads
+  could not learn.
+- Team preview back labels with one known and one unknown Pokemon are trained on "x was one of the
+  back two" (summed over every possible partner), following the partial-label rule.
+- Team preview conditional picks are scored for every possible earlier pick (6 x 6), so the losses
+  can sum over unordered pairs and inference can rank all lead pairs at once.
+
 ## Left for training time
 
 Layer widths and counts, attention heads, optimizer and schedule, and how strongly each loss is

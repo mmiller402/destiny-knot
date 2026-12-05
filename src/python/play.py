@@ -1,0 +1,248 @@
+"""
+Destiny Knot Showdown player: accepts challenges from chosen users and plays them with the models.
+
+Usage (from src/python):
+
+    # local server (showdown-server/, started with `node pokemon-showdown start --no-security 8000`)
+    python play.py --server local --team ../../teams/test_team.txt --opponents gingerific
+
+    # official server: set the account password first (never passed on the command line)
+    #   PowerShell:  $env:DESTINY_KNOT_PASSWORD = "..."
+    python play.py --server showdown --team ../../teams/test_team.txt --opponents gingerific
+
+The bot accepts one challenge at a time, in the given format only (default Reg M-C Bo3 with open
+team sheets), and keeps accepting until stopped (Ctrl+C). Moves are sampled in proportion to the
+model's probabilities over the legal options. If anything goes wrong while choosing, it plays a
+random legal move instead of timing out, and logs the error.
+
+An untrained checkpoint plays almost randomly; it is only for testing the pipeline. On the official
+server an untrained checkpoint is refused unless --allow-untrained is given.
+"""
+
+import argparse
+import asyncio
+import logging
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+from poke_env import AccountConfiguration, LocalhostServerConfiguration, ShowdownServerConfiguration
+from poke_env.battle import AbstractBattle, DoubleBattle
+from poke_env.player import DoubleBattleOrder, Player
+from poke_env.teambuilder import ConstantTeambuilder
+
+from checkpoint import LoadedModel, load_checkpoint
+from embed_state import BattleContext
+from live import (
+    LiveBattle,
+    battle_batch,
+    forget_inactive,
+    match_nickname,
+    option_order,
+    request_legal_masks,
+    sample,
+    team_preview_batch,
+    track_line,
+)
+
+DEFAULT_FORMAT = "gen9championsvgc2026regmcbo3"
+DEFAULT_USERNAME = "destinyknotbot"
+PASSWORD_ENV = "DESTINY_KNOT_PASSWORD"
+REPO = Path(__file__).resolve().parents[2]
+
+log = logging.getLogger("destiny_knot")
+
+
+class DestinyKnotPlayer(Player):
+    def __init__(self, model: LoadedModel, own_rating: float, seed: int | None = None, **kwargs):
+        super().__init__(**kwargs)
+        self.model = model
+        # opponent rating unknown in challenges; "format" rides along for the encoder
+        self.ratings = {"self": own_rating, "opponent": None, "format": kwargs.get("battle_format", "")}
+        self.rng = np.random.default_rng(seed)
+        self.live: dict[str, LiveBattle] = {}
+        team = kwargs.get("team")
+        self.team_sets = ConstantTeambuilder(team).team if isinstance(team, str) else []
+
+    def _fill_own_sets(self, battle: DoubleBattle):
+        """Showdown's request doesn't include natures; take them (and anything else missing)
+        from our own team file so our team sheet matches what the open team sheet shows."""
+        for mon in battle.team.values():
+            tb = next((t for t in self.team_sets if t.species and mon.identifies_as(t.species)), None) or next(
+                (t for t in self.team_sets if t.nickname and mon.identifies_as(t.nickname)), None
+            )
+            if tb is None:
+                continue
+            if not mon.nature and tb.nature:
+                mon._nature = tb.nature
+            if not mon.item and tb.item:
+                mon.item = tb.item
+
+    # -- message hooks: keep team sheets matched to nicknames, track last move / Disable -----
+
+    async def _handle_battle_message(self, split_messages):
+        tag = split_messages[0][0][1:] if split_messages and split_messages[0] else ""
+        battle = self.battles.get(tag)
+        if isinstance(battle, DoubleBattle):
+            matched = self.live.setdefault(tag, LiveBattle()).matched_keys
+            for parts in split_messages[1:]:
+                if len(parts) > 3 and parts[1] in ("switch", "drag", "replace"):
+                    try:
+                        match_nickname(battle, parts[2], parts[3], matched)
+                    except Exception:  # never break message handling
+                        log.warning("nickname matching failed for %s", parts, exc_info=True)
+        await super()._handle_battle_message(split_messages)
+        battle = self.battles.get(tag)
+        live = self.live.get(tag)
+        if isinstance(battle, DoubleBattle) and live is not None and live.ctx is not None:
+            for parts in split_messages[1:]:
+                try:
+                    track_line(battle, live.ctx, parts)
+                except Exception:  # tracking is best-effort; never break message handling
+                    log.debug("tracking failed for %s", parts, exc_info=True)
+            forget_inactive(live.ctx)
+
+    # -- decisions ------------------------------------------------------------------------
+
+    def teampreview(self, battle: AbstractBattle) -> str:
+        assert isinstance(battle, DoubleBattle)
+        try:
+            return self._teampreview(battle)
+        except Exception:
+            log.exception("team preview failed in %s; choosing randomly", battle.battle_tag)
+            return self.random_teampreview(battle)
+
+    def _teampreview(self, battle: DoubleBattle) -> str:
+        n_own = len(battle.team)
+        self._fill_own_sets(battle)
+        ctx = BattleContext(battle, {slot: "unknown" for slot in range(1, n_own + 1)})
+        live = self.live.setdefault(battle.battle_tag, LiveBattle())
+        live.ctx = ctx
+        net = self.model.team_preview
+        with torch.no_grad():
+            batch = team_preview_batch(self.model, battle, ctx, self.ratings)
+            out = net(batch)
+            present = [1] * n_own + [0] * (6 - n_own)
+            a, _ = sample(out["lead_a"][0], present, self.rng)
+            b, _ = sample(out["lead_b"][0, a], [p and i != a for i, p in enumerate(present)], self.rng)
+            batch["tp_leads"] = torch.tensor([[a, b]])
+            out = net(batch)
+            rest = [p and i not in (a, b) for i, p in enumerate(present)]
+            x, _ = sample(out["back_1"][0], rest, self.rng)
+            y, _ = sample(out["back_2"][0, x], [r and i != x for i, r in enumerate(rest)], self.rng)
+        live.selected = [a + 1, b + 1, x + 1, y + 1]
+        ctx.own_brought = {slot: ("yes" if slot in live.selected else "no") for slot in range(1, n_own + 1)}
+        for slot in live.selected:
+            ctx.own_mons[slot - 1]._selected_in_teampreview = True
+        names = [ctx.own_mons[s - 1].species for s in live.selected]
+        log.info("%s team preview: leads %s, back %s", battle.battle_tag, names[:2], names[2:])
+        return "/team " + "".join(str(s) for s in live.selected)
+
+    def choose_move(self, battle: AbstractBattle):
+        assert isinstance(battle, DoubleBattle)
+        try:
+            return self._choose_move(battle)
+        except Exception:
+            log.exception("choosing failed in %s turn %s; playing a random legal move", battle.battle_tag, battle.turn)
+            return self.choose_random_doubles_move(battle)
+
+    def _choose_move(self, battle: DoubleBattle) -> DoubleBattleOrder:
+        live = self.live.setdefault(battle.battle_tag, LiveBattle())
+        if live.ctx is None:  # e.g. reconnected mid-battle: rebuild what we know
+            own = {s: ("yes" if m.revealed or m.active else "unknown") for s, m in enumerate(battle.team.values(), start=1)}
+            live.ctx = BattleContext(battle, own)
+        ctx = live.ctx
+        masks, forced = request_legal_masks(battle, ctx)
+        net = self.model.battle
+        with torch.no_grad():
+            batch = battle_batch(self.model, battle, ctx, self.ratings, masks)
+            out = net(batch)
+            a, probs_a = sample(out["policy"][0, 0], masks[0], self.rng)
+            # Slot b can't switch to the same Pokemon or Mega Evolve as well
+            mask_b = list(masks[1])
+            if 1 <= a <= 6:
+                mask_b[a] = 0
+            if a >= 27:
+                mask_b[27:] = [0] * 20
+            if sum(mask_b) == 0:
+                mask_b[0] = 1
+            batch["legal"][0, 1] = torch.tensor(mask_b, dtype=torch.bool)
+            out = net(batch, partner_override={"": torch.tensor([a])})
+            b, probs_b = sample(out["policy"][0, 1], mask_b, self.rng)
+        orders = [
+            forced[pos] or option_order(battle, ctx, pos, choice) for pos, choice in ((0, a), (1, b))
+        ]
+        self._log_choice(battle, probs_a, probs_b, a, b)
+        return DoubleBattleOrder(orders[0], orders[1])
+
+    def _log_choice(self, battle, probs_a, probs_b, a, b):
+        if not log.isEnabledFor(logging.INFO):
+            return
+        top = lambda p: ", ".join(f"{i}:{p[i]:.2f}" for i in np.argsort(-p)[:3] if p[i] > 0)
+        log.info("%s turn %s: slot a -> %d (top %s) | slot b -> %d (top %s)",
+                 battle.battle_tag, battle.turn, a, top(probs_a), b, top(probs_b))  # fmt: skip
+
+    def _battle_finished_callback(self, battle: AbstractBattle):
+        result = "won" if battle.won else "lost" if battle.lost else "tied"
+        log.info("%s finished: %s", battle.battle_tag, result)
+        self.live.pop(battle.battle_tag, None)
+
+
+async def serve(player: DestinyKnotPlayer, opponents: list[str] | None, games: int | None):
+    """Accepts challenges one at a time until stopped (or `games` battles)."""
+    played = 0
+    who = ", ".join(opponents) if opponents else "anyone"
+    while games is None or played < games:
+        log.info("Waiting for a %s challenge from %s", player.format, who)
+        await player.accept_challenges(opponents, 1)
+        played += 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Play Destiny Knot on Pokemon Showdown")
+    parser.add_argument("--server", choices=["local", "showdown"], default="local")
+    parser.add_argument("--team", type=Path, required=True, help="team file (Showdown export or packed)")
+    parser.add_argument("--opponents", nargs="+", required=True, help="usernames allowed to challenge the bot")
+    parser.add_argument("--checkpoint", type=Path, default=REPO / "models" / "untrained.pt")
+    parser.add_argument("--username", default=DEFAULT_USERNAME)
+    parser.add_argument("--format", default=DEFAULT_FORMAT)
+    parser.add_argument("--rating", type=float, default=1600.0, help="own rating fed to the models")
+    parser.add_argument("--games", type=int, default=None, help="stop after this many accepted challenges")
+    parser.add_argument("--allow-untrained", action="store_true", help="allow an untrained model on the official server")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--log-level", default="INFO")
+    args = parser.parse_args()
+    logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
+
+    model = load_checkpoint(args.checkpoint)
+    if not model.trained:
+        log.warning("Checkpoint %s is UNTRAINED: moves are close to random (pipeline testing only)", args.checkpoint)
+        if args.server == "showdown" and not args.allow_untrained:
+            raise SystemExit("Refusing to play an untrained model on the official server (use --allow-untrained to override)")
+
+    password = os.environ.get(PASSWORD_ENV) or None
+    if args.server == "showdown" and password is None:
+        log.warning("%s is not set; logging in without a password only works for unregistered names", PASSWORD_ENV)
+    server = ShowdownServerConfiguration if args.server == "showdown" else LocalhostServerConfiguration
+
+    player = DestinyKnotPlayer(
+        model,
+        args.rating,
+        seed=args.seed,
+        account_configuration=AccountConfiguration(args.username, password),
+        battle_format=args.format,
+        team=args.team.read_text(encoding="utf-8"),
+        server_configuration=server,
+        accept_open_team_sheet=True,
+        max_concurrent_battles=1,
+        log_level=logging.WARNING,
+    )
+    try:
+        asyncio.run(serve(player, args.opponents, args.games))
+    except KeyboardInterrupt:
+        log.info("Stopped")
+
+
+if __name__ == "__main__":
+    main()

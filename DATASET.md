@@ -35,6 +35,13 @@ data/dataset/
 - `decision_battle[i]` is the battle row (within the same shard) of decision `i`;
   `battle_decision_start` / `battle_decision_count` give each battle's decision rows.
 
+## Formats
+
+`battle_format` is the replay's Showdown format as a code in the `formats` vocabulary
+(Reg M-A, M-B, M-C best-of-3). All three use the same Champions mechanics (Reg M-B's Showdown mod
+only changes which Pokemon and items are legal), so they share one dataset; filter on this field
+to train on one regulation.
+
 ## Split
 
 `battle_split`: 0 = train, 1 = validation, 2 = test, 90 / 5 / 5 by best-of-3 set (`battle_set_id`,

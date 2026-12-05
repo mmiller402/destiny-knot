@@ -59,6 +59,12 @@ ENDED_BY = ["faint", "forfeit", "timeout"]
 SIDES = ["self", "opponent"]
 GENDERS = ["male", "female", "neutral"]
 STATUSES = ["brn", "par", "psn", "tox", "slp", "frz", "fnt"]
+# Showdown formats in the dataset; append only so codes stay stable
+FORMATS = [
+    "gen9championsvgc2026regmabo3",
+    "gen9championsvgc2026regmbbo3",
+    "gen9championsvgc2026regmcbo3",
+]
 
 
 def _showdown_ids() -> dict[str, list[str]]:
@@ -93,6 +99,7 @@ def build_vocabs() -> dict[str, Vocab]:
             Vocab("decision_types", DECISION_TYPES),
             Vocab("ended_by", ENDED_BY),
             Vocab("sides", SIDES),
+            Vocab("formats", FORMATS),
         ]
     }
 

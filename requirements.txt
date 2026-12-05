@@ -1,0 +1,7 @@
+# Destiny Knot (Python 3.14). Install into the venv with:
+#   python -m pip install -r requirements.txt
+# Direct dependencies only; pip resolves the rest. Versions are the latest as of 2026-11-29.
+poke_env==0.17.0     # Showdown client, battle tracking (pins websockets==16.1.1)
+torch==2.15.0        # models (CPU build; install a CUDA build separately for GPU training)
+numpy==2.5.5         # dataset arrays
+httpx[http2]==0.29.0 # replay scraper
