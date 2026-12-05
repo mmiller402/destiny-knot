@@ -17,7 +17,8 @@ from math import floor
 from pathlib import Path
 from typing import Any
 
-from poke_env.battle import DoubleBattle, Effect, Field, Move, MoveCategory, Pokemon, PokemonType
+from poke_env.battle import SPECIAL_MOVES, DoubleBattle, Effect, Field, Move, MoveCategory, Pokemon, PokemonType
+from poke_env.battle.double_battle import _SHOWDOWN_TARGET_SLOTS
 from poke_env.data import GenData, to_id_str
 
 GEN = 9
@@ -321,12 +322,7 @@ def side_state(battle: DoubleBattle, ctx: BattleContext, own: bool) -> dict:
     active = battle.active_pokemon if own else battle.opponent_active_pokemon
     conditions = battle.side_conditions if own else battle.opponent_side_conditions
 
-    if own:
-        brought = ctx.own_brought
-    else:
-        revealed = {i for i, m in enumerate(mons, start=1) if m.revealed}
-        rest = "no" if len(revealed) >= 4 else "unknown"
-        brought = {i: ("yes" if i in revealed else rest) for i in range(1, len(mons) + 1)}
+    brought = ctx.own_brought if own else opponent_brought(ctx)
 
     pokemon = []
     for slot, mon in enumerate(mons, start=1):
@@ -398,13 +394,26 @@ def move_action_index(move_slot: int, target: int, mega: bool) -> int:
     return 7 + 5 * move_slot + (target + 2) + (MEGA_OFFSET if mega else 0)
 
 
-def can_mega_evolve(battle: DoubleBattle, mon: Pokemon) -> bool:
-    if battle.used_mega_evolve or to_id_str(mon.species) in MEGA_SPECIES:
+def opponent_brought(ctx: BattleContext) -> dict[int, str]:
+    """What the POV player knows about which opponent Pokemon were brought: revealed ones
+    are 'yes'; once 4 are revealed the other 2 are 'no'; otherwise 'unknown'."""
+    revealed = {i for i, m in enumerate(ctx.opp_mons, start=1) if m.revealed}
+    rest = "no" if len(revealed) >= 4 else "unknown"
+    return {i: ("yes" if i in revealed else rest) for i in range(1, len(ctx.opp_mons) + 1)}
+
+
+def _actives(battle: DoubleBattle, own: bool) -> list[Pokemon | None]:
+    return battle.active_pokemon if own else battle.opponent_active_pokemon
+
+
+def can_mega_evolve(battle: DoubleBattle, mon: Pokemon, own: bool = True) -> bool:
+    used = battle.used_mega_evolve if own else battle.opponent_used_mega_evolve
+    if used or to_id_str(mon.species) in MEGA_SPECIES:
         return False
     return mega_form(mon) is not None
 
 
-def is_trapped(battle: DoubleBattle, mon: Pokemon) -> bool:
+def is_trapped(battle: DoubleBattle, mon: Pokemon, own: bool = True) -> bool:
     if PokemonType.GHOST in mon.types or mon.item == "shedshell":
         return False
     if any(effect in TRAPPING_EFFECTS for effect in mon.effects):
@@ -414,7 +423,7 @@ def is_trapped(battle: DoubleBattle, mon: Pokemon) -> bool:
     grounded = (
         PokemonType.FLYING not in mon.types and mon.ability != "levitate" and mon.item != "airballoon"
     )
-    for foe in battle.opponent_active_pokemon:
+    for foe in _actives(battle, not own):
         if foe is None:
             continue
         if foe.ability == "shadowtag" and mon.ability != "shadowtag":
@@ -426,15 +435,45 @@ def is_trapped(battle: DoubleBattle, mon: Pokemon) -> bool:
     return False
 
 
-def usable_move_ids(battle: DoubleBattle, mon: Pokemon, ctx: BattleContext) -> set[str]:
+def possible_targets(battle: DoubleBattle, move: Move, mon: Pokemon, own: bool = True) -> list[int]:
+    """Target positions the acting Pokemon may choose, relative to its own side:
+    -1 / -2 = its own side's slot a / b, 1 / 2 = the other side's slot a / b, 0 = no target.
+    Own side uses poke-env's rules; the opponent side mirrors them."""
+    if own:
+        return battle.get_possible_showdown_targets(move, mon)
+    if move.id in SPECIAL_MOVES:
+        return [0]
+    actives = battle.opponent_active_pokemon
+    if mon is actives[0]:
+        self_pos, ally_pos = -1, -2
+    elif mon is actives[1]:
+        self_pos, ally_pos = -2, -1
+    else:
+        raise ValueError(f"{mon.species} is not an active opponent Pokemon")
+    if move.non_ghost_target and PokemonType.GHOST not in mon.types:
+        return [0]
+    if move.id == "pollenpuff" and Effect.HEAL_BLOCK in mon.effects:
+        targets = [1, 2]
+    else:
+        slot_map = {"self": self_pos, "ally": ally_pos, "opp1": 1, "opp2": 2, "empty": 0}
+        targets = [slot_map[s] for s in _SHOWDOWN_TARGET_SLOTS[move.target.name]]
+    keep = (
+        {0}
+        | {-1 if key[2] == "a" else -2 for key in battle._opponent_active_pokemon}
+        | {1 if key[2] == "a" else 2 for key in battle._active_pokemon}
+    )
+    return [t for t in targets if t in keep]
+
+
+def usable_move_ids(battle: DoubleBattle, mon: Pokemon, ctx: BattleContext, own: bool = True) -> set[str]:
     """Moves Showdown would let this Pokemon select, rebuilt from the known state."""
     last = ctx.last_move.get(id(mon))
     usable = set()
     imprisoned = set()
-    for foe in battle.opponent_active_pokemon:
+    for foe in _actives(battle, not own):
         if foe is not None and Effect.IMPRISON in foe.effects:
-            imprisoned |= set(ctx.sheet_moves(foe, own=False))
-    for move_id in ctx.sheet_moves(mon, own=True):
+            imprisoned |= set(ctx.sheet_moves(foe, own=not own))
+    for move_id in ctx.sheet_moves(mon, own=own):
         move = mon.moves.get(move_id)
         if move is None or current_pp(move) <= 0:
             continue
@@ -463,44 +502,50 @@ def usable_move_ids(battle: DoubleBattle, mon: Pokemon, ctx: BattleContext) -> s
     return usable
 
 
-def switch_mask_entries(battle: DoubleBattle, ctx: BattleContext) -> list[int]:
-    """Team-sheet slots the player can switch to (brought, alive, on the bench)."""
-    slots = []
-    for slot, mon in enumerate(ctx.own_mons, start=1):
-        if ctx.own_brought.get(slot) == "yes" and not mon.fainted and not mon.active:
-            slots.append(slot)
-    return slots
+def switch_mask_entries(battle: DoubleBattle, ctx: BattleContext, own: bool = True) -> list[int]:
+    """Team-sheet slots that side can switch to: alive, on the bench, and brought. For the
+    opponent, any Pokemon not known to be left behind counts (the POV player can't tell)."""
+    mons = ctx.own_mons if own else ctx.opp_mons
+    brought = ctx.own_brought if own else opponent_brought(ctx)
+    allowed = {"yes"} if own else {"yes", "unknown"}
+    return [
+        slot
+        for slot, mon in enumerate(mons, start=1)
+        if brought.get(slot) in allowed and not mon.fainted and not mon.active
+    ]
 
 
-def legal_mask_turn(battle: DoubleBattle, pos: int, ctx: BattleContext) -> list[int]:
+def legal_mask_turn(battle: DoubleBattle, pos: int, ctx: BattleContext, own: bool = True) -> list[int]:
     """Rebuilt 47-option legal mask for one active slot at a start-of-turn decision."""
     mask = [0] * ACTION_SPACE_SIZE
-    mon = battle.active_pokemon[pos]
+    mon = _actives(battle, own)[pos]
     if mon is None:
         mask[0] = 1
         return mask
-    mega = can_mega_evolve(battle, mon)
-    usable = usable_move_ids(battle, mon, ctx)
-    for move_slot, move_id in enumerate(ctx.sheet_moves(mon, own=True)):
+    mega = can_mega_evolve(battle, mon, own)
+    usable = usable_move_ids(battle, mon, ctx, own)
+    for move_slot, move_id in enumerate(ctx.sheet_moves(mon, own=own)):
         if move_id not in usable:
             continue
-        for target in battle.get_possible_showdown_targets(mon.moves[move_id], mon):
+        for target in possible_targets(battle, mon.moves[move_id], mon, own):
             mask[move_action_index(move_slot, target, False)] = 1
             if mega:
                 mask[move_action_index(move_slot, target, True)] = 1
-    if not is_trapped(battle, mon):
-        for slot in switch_mask_entries(battle, ctx):
+    if not is_trapped(battle, mon, own):
+        for slot in switch_mask_entries(battle, ctx, own):
             mask[slot] = 1
     if sum(mask) == 0:
         mask[0] = 1
     return mask
 
 
-def legal_mask_force_switch(battle: DoubleBattle, must_switch: bool, ctx: BattleContext) -> list[int]:
+def legal_mask_force_switch(
+    battle: DoubleBattle, must_switch: bool, ctx: BattleContext, own: bool = True
+) -> list[int]:
     """Mask for a mid-turn replacement request: switches only, or pass for the other slot."""
     mask = [0] * ACTION_SPACE_SIZE
     if must_switch:
-        for slot in switch_mask_entries(battle, ctx):
+        for slot in switch_mask_entries(battle, ctx, own):
             mask[slot] = 1
     if sum(mask) == 0:
         mask[0] = 1

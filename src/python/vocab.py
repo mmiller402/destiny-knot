@@ -54,7 +54,7 @@ ACTION_REASONS = [
 ]  # fmt: skip
 POSITIONS = ["active_a", "active_b", "bench", "fainted", "not_brought", "unknown"]
 BROUGHT = ["yes", "no", "unknown"]
-DECISION_TYPES = ["turn", "force_switch"]
+DECISION_TYPES = ["turn", "force_switch", "opponent_force_switch"]  # append only: codes must stay stable
 ENDED_BY = ["faint", "forfeit", "timeout"]
 SIDES = ["self", "opponent"]
 GENDERS = ["male", "female", "neutral"]

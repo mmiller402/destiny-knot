@@ -1,15 +1,16 @@
 """
 Replay-to-data converter for Destiny Knot.
 
-Replays Pokemon Showdown battle logs from one player's point of view (POV), builds
-one record per battle, and writes the records to the sharded NumPy dataset
+Replays Pokemon Showdown battle logs from each player's point of view (POV), builds
+one record per battle per player, and writes the records to the sharded NumPy dataset
 (see dataset.py). In memory, a record looks like:
 
 {
-  "battle_id", "pov", "ratings": {"self", "opponent"},
+  "battle_id", "set_id", "pov", "ratings": {"self", "opponent"},
   "team_sheets": {"self": [6 entries], "opponent": [6 entries]},   # team preview state
   "team_preview": {"decision": {"leads": [slot, slot], "back": [slot | "unknown", ...]}},
-  "decisions": [{"state": {...}, "actions": [slot_a_action, slot_b_action]}, ...],
+  "decisions": [{"state": {...}, "actions": [slot_a, slot_b], "opponent_actions": [slot_a, slot_b]}, ...],
+  "opponent_brought_final": {slot: "yes" | "no" | "unknown"},
   "outcome": {"winner", "pov_won", "ended_by", "forfeited_by", "turns"}
 }
 
@@ -23,22 +24,34 @@ import re
 import traceback
 from pathlib import Path
 from threading import Thread
+from typing import NamedTuple
 
 from poke_env.battle import DoubleBattle, Effect, Move, Pokemon
 from poke_env.data import to_id_str
 from poke_env.player import Player
 from poke_env.ps_client import AccountConfiguration
 
-from dataset import ShardWriter
+from dataset import ShardWriter, compute_stats
 from embed_state import (
     BattleContext,
     embed_state,
     legal_mask_force_switch,
     legal_mask_turn,
     move_action_index,
+    possible_targets,
 )
 
 _READER_LOOP: asyncio.AbstractEventLoop | None = None
+REPLAYS_DIR = Path(__file__).resolve().parents[2] / "data" / "replays"
+
+
+class Side(NamedTuple):
+    """One player as seen from the POV player's record."""
+
+    own: bool  # True = the POV player, False = the opponent
+    role: str  # "p1" / "p2"
+    slot_of: dict[str, int]  # poke-env team key -> team-sheet slot (1-6)
+    name: str | None  # Showdown username
 
 
 class SkippedReplay(Exception):
@@ -98,10 +111,11 @@ class LogReader(Player):
         if "|showteam|" not in chunks[0]:
             raise ValueError("no open team sheets in log")
 
-        pov = battle.player_role
+        pov, opp = battle.player_role, battle.opponent_role
         self._apply_nicknames(battle, log)
         own_team_keys = list(battle.team.keys())
-        own_brought = self._own_brought(log, pov, own_team_keys)
+        opp_team_keys = list(battle.opponent_team.keys())
+        own_brought = self._brought_by_end(log, pov, own_team_keys)
         ctx = BattleContext(battle, own_brought)
         if any(entry["nature"] is None for entry in ctx.own_sheet + ctx.opp_sheet):
             # Showdown added natures to open team sheets on 2026-05-28; older replays are not used
@@ -110,14 +124,20 @@ class LogReader(Player):
             # Illusion credits moves to the wrong Pokemon in the log; these replays are not used
             raise SkippedReplay("Illusion on a team sheet")
         slot_of = {key: i for i, key in enumerate(own_team_keys, start=1)}
+        names = dict(re.findall(r"\|player\|(p[12])\|([^|\n]+)\|", log))
+        own_side = Side(True, pov, slot_of, names.get(pov))
+        opp_side = Side(False, opp, {key: i for i, key in enumerate(opp_team_keys, start=1)}, names.get(opp))
 
         record = {
             "battle_id": replay_id,
+            "set_id": self._set_id(log, replay_id),
             "pov": pov,
             "ratings": self._ratings(log, pov),
             "team_sheets": {"self": ctx.own_sheet, "opponent": ctx.opp_sheet},
             "team_preview": {"decision": self._team_preview_decision(chunks[1], pov, slot_of, own_brought)},
             "decisions": [],
+            # Belief labels: which opponent Pokemon were brought, as known by the end of the game
+            "opponent_brought_final": self._brought_by_end(log, opp, opp_team_keys),
         }
 
         previous_had_turn = False
@@ -132,29 +152,40 @@ class LogReader(Player):
                     turn_end += 1
                 turn_text = "\n".join(chunks[i : turn_end + 1])
                 next_turn_text = "\n".join(chunks[turn_end + 1 : turn_end + 3])
-                actions = [
-                    {
-                        **self._turn_action(battle, ctx, chunk, turn_text, next_turn_text, pos, slot_of),
-                        "legal": legal_mask_turn(battle, pos, ctx),
-                    }
-                    for pos in (0, 1)
-                ]
-                record["decisions"].append({"state": state, "actions": actions})
-            elif i > 1 and _lines(chunk, f"|switch|{pov}"):
-                state = embed_state(battle, ctx, "force_switch")
-                actions = []
-                for pos in (0, 1):
-                    action = self._force_switch_action(chunk, pov, pos, slot_of)
-                    action["legal"] = legal_mask_force_switch(battle, action["kind"] == "switch", ctx)
-                    actions.append(action)
-                record["decisions"].append({"state": state, "actions": actions})
+                actions, opponent_actions = (
+                    [
+                        {
+                            **self._turn_action(battle, ctx, chunk, turn_text, next_turn_text, pos, side),
+                            "legal": legal_mask_turn(battle, pos, ctx, side.own),
+                        }
+                        for pos in (0, 1)
+                    ]
+                    for side in (own_side, opp_side)
+                )
+                record["decisions"].append({"state": state, "actions": actions, "opponent_actions": opponent_actions})
+            elif i > 1 and (_lines(chunk, f"|switch|{pov}") or _lines(chunk, f"|switch|{opp}")):
+                # Mid-turn replacement (after a faint, U-turn, Eject Button, ...). Rows where only the
+                # opponent replaces are kept as labels for the opponent heads.
+                decision_type = "force_switch" if _lines(chunk, f"|switch|{pov}") else "opponent_force_switch"
+                state = embed_state(battle, ctx, decision_type)
+                actions, opponent_actions = (
+                    [
+                        {
+                            **(action := self._force_switch_action(chunk, side, pos)),
+                            "legal": legal_mask_force_switch(battle, action["kind"] == "switch", ctx, side.own),
+                        }
+                        for pos in (0, 1)
+                    ]
+                    for side in (own_side, opp_side)
+                )
+                record["decisions"].append({"state": state, "actions": actions, "opponent_actions": opponent_actions})
 
             await self._process_chunk(tag, chunk)
             self._track(battle, ctx, chunk)
             previous_had_turn = "|turn|" in chunk
 
         for decision in record["decisions"]:
-            for action in decision["actions"]:
+            for action in decision["actions"] + decision["opponent_actions"]:
                 index = action.get("index")
                 action["illegal_per_mask"] = index is not None and action["legal"][index] == 0
         record["outcome"] = self._outcome(log, pov, battle.turn)
@@ -193,14 +224,23 @@ class LogReader(Player):
             setattr(battle, attr, renamed)
 
     @staticmethod
-    def _own_brought(log: str, pov: str, own_team_keys: list[str]) -> dict[int, str]:
-        """The player knows their brought 4; the replay only shows the ones that came out."""
+    def _brought_by_end(log: str, role: str, team_keys: list[str]) -> dict[int, str]:
+        """Which of a player's Pokemon were brought, as shown by the whole replay: the ones that
+        came out are 'yes'; once 4 came out the rest are 'no'; otherwise 'unknown'. For the POV
+        player this is their own knowledge; for the opponent it is the belief-head label."""
         seen = {
             _team_key(m.group(1))
-            for m in re.finditer(rf"\|(?:switch|drag|replace)\|({pov}[ab]: [^|]*)\|", log)
+            for m in re.finditer(rf"\|(?:switch|drag|replace)\|({role}[ab]: [^|]*)\|", log)
         }
         rest = "no" if len(seen) >= 4 else "unknown"
-        return {i: ("yes" if key in seen else rest) for i, key in enumerate(own_team_keys, start=1)}
+        return {i: ("yes" if key in seen else rest) for i, key in enumerate(team_keys, start=1)}
+
+    @staticmethod
+    def _set_id(log: str, replay_id: str) -> str:
+        """Best-of-3 set this game belongs to (all games of a set link the same set page);
+        the replay itself for games outside a set."""
+        match = re.search(r'href="/game-(bestof\d+-[^"]+)"', log)
+        return match.group(1) if match else replay_id
 
     @staticmethod
     def _ratings(log: str, pov: str) -> dict:
@@ -228,20 +268,20 @@ class LogReader(Player):
         turn_text: str,
         next_turn_text: str,
         pos: int,
-        slot_of: dict,
+        side: Side,
     ) -> dict:
-        """Label one active slot's start-of-turn decision.
+        """Label one active slot's start-of-turn decision for either side.
 
         `chunk` is the first log chunk of the turn (where chosen switches happen);
         `turn_text` is the whole turn, including chunks after mid-turn switches;
         `next_turn_text` is only used to read the target of a two-turn move.
         """
-        pov = battle.player_role
-        mon = battle.active_pokemon[pos]
+        role = side.role
+        mon = (battle.active_pokemon if side.own else battle.opponent_active_pokemon)[pos]
         if mon is None:
             return {"kind": "no_decision", "index": 0}
-        ident = rf"{pov}[ab]: {re.escape(mon.name)}"
-        sheet_moves = ctx.sheet_moves(mon, own=True)
+        ident = rf"{role}[ab]: {re.escape(mon.name)}"
+        sheet_moves = ctx.sheet_moves(mon, own=side.own)
         mega = re.search(rf"\|-mega\|{ident}\|", turn_text) is not None
 
         forced_reason = None
@@ -264,7 +304,7 @@ class LogReader(Player):
         if any("[from] lockedmove" in p[5:] or "[from]lockedmove" in p[5:] for p in own_move_lines):
             forced_reason = forced_reason or "locked_move"
             move_line = move_line or next(p for p in own_move_lines if "[from] lockedmove" in p[5:])
-        switch_line = next(iter(_lines(chunk, f"|switch|{pov}{slot_letter}: ")), None)
+        switch_line = next(iter(_lines(chunk, f"|switch|{role}{slot_letter}: ")), None)
         cant_line = next((p for p in _lines(turn_text, "|cant|") if re.fullmatch(ident, p[2])), None)
 
         move_pos = turn_text.find("|".join(move_line)) if move_line is not None else -1
@@ -274,13 +314,13 @@ class LogReader(Player):
         )
 
         if switch_line is not None and move_line is None:
-            to_slot = slot_of[_team_key(switch_line[2])]
+            to_slot = side.slot_of[_team_key(switch_line[2])]
             action.update(kind="switch", switch_to=to_slot, index=to_slot)
         elif move_line is not None and 0 <= encore_pos < move_pos:
             # Encore landed earlier this turn and replaced whatever move was chosen
             action.update(kind="hidden", reason="encore_replaced_choice", mega=mega)
         elif move_line is not None:
-            fields = self._move_fields(battle, mon, move_line, sheet_moves, mega, turn_text, next_turn_text)
+            fields = self._move_fields(battle, mon, move_line, sheet_moves, mega, turn_text, next_turn_text, side)
             action.update(kind="move", **fields)
         elif confused_self_hit:
             action.update(kind="hidden", reason="confusion", mega=mega)
@@ -292,11 +332,11 @@ class LogReader(Player):
         elif re.search(rf"\|faint\|{ident}\n", turn_text + "\n"):
             action.update(kind="hidden", reason="fainted_before_acting", mega=mega)
         elif "|win|" in turn_text or "forfeited." in turn_text:
-            if f"|-message|{self.username} forfeited." in turn_text:
+            if f"|-message|{side.name} forfeited." in turn_text:
                 action.update(kind="forfeit")
             else:
                 action.update(kind="hidden", reason="battle_ended")
-        elif _lines(chunk, f"|drag|{pov}{slot_letter}: "):
+        elif _lines(chunk, f"|drag|{role}{slot_letter}: "):
             action.update(kind="hidden", reason="removed_before_acting", mega=mega)
         else:
             action.update(kind="hidden", reason="unknown", mega=mega)
@@ -315,6 +355,7 @@ class LogReader(Player):
         mega: bool,
         turn_text: str,
         next_turn_text: str,
+        side: Side,
     ) -> dict:
         move_id = to_id_str(parts[3])
         move_slot = sheet_moves.index(move_id) if move_id in sheet_moves else None
@@ -341,10 +382,11 @@ class LogReader(Player):
         target_known = True
         move = mon.moves.get(move_id) or Move(move_id, gen=battle.gen)
         # Same target rules as the legal mask (e.g. Curse from a non-Ghost has no target)
-        if battle.get_possible_showdown_targets(move, mon) != [0]:
+        # Targets are relative to the acting Pokemon's side: -1/-2 own side, 1/2 other side
+        if possible_targets(battle, move, mon, side.own) != [0]:
             match = re.fullmatch(r"(p[12])([ab]): .*", target_ident)
             if match:
-                own = match.group(1) == battle.player_role
+                own = match.group(1) == side.role
                 target = (-1 if match.group(2) == "a" else -2) if own else (1 if match.group(2) == "a" else 2)
             else:
                 target_known = False
@@ -355,12 +397,12 @@ class LogReader(Player):
         return fields
 
     @staticmethod
-    def _force_switch_action(chunk: str, pov: str, pos: int, slot_of: dict) -> dict:
+    def _force_switch_action(chunk: str, side: Side, pos: int) -> dict:
         slot_letter = "a" if pos == 0 else "b"
-        switch_line = next(iter(_lines(chunk, f"|switch|{pov}{slot_letter}: ")), None)
+        switch_line = next(iter(_lines(chunk, f"|switch|{side.role}{slot_letter}: ")), None)
         if switch_line is None:
             return {"kind": "no_decision", "index": 0}
-        to_slot = slot_of[_team_key(switch_line[2])]
+        to_slot = side.slot_of[_team_key(switch_line[2])]
         return {"kind": "switch", "switch_to": to_slot, "index": to_slot}
 
     @staticmethod
@@ -443,41 +485,65 @@ def team_sheets_have_natures(log: str) -> bool:
     )
 
 
-def main(out_dir: Path, num_records: int | None = None, role: str = "p1"):
-    """Converts replays into a sharded NumPy dataset in `out_dir` (must not already hold
-    shards). Stops after `num_records` battles if given; skipped replays don't count."""
-    replay_path = Path(__file__).resolve().parents[2] / "data" / "replay_data.json"
+def replay_files(formats: list[str] | None = None) -> list[Path]:
+    """The scraped replay files (data/replays/<format>.jsonl), optionally only some formats."""
+    files = sorted(REPLAYS_DIR.glob("*.jsonl"))
+    if formats is not None:
+        files = [f for f in files if f.stem in formats]
+        missing = set(formats) - {f.stem for f in files}
+        if missing:
+            raise FileNotFoundError(f"no replay file for {sorted(missing)} in {REPLAYS_DIR}")
+    return files
 
+
+def main(out_dir: Path, num_replays: int | None = None, formats: list[str] | None = None):
+    """Converts scraped replays into a sharded NumPy dataset in `out_dir` (must not already
+    hold shards): one record per player per replay, then the normalization stats. Reads every
+    file in data/replays/ (or only `formats`). Stops after `num_replays` converted replays if
+    given; skipped replays don't count."""
     _init_worker_loop()
     writer = ShardWriter(out_dir)
     written = skipped = num_errors = 0
-    with open(replay_path, "r", encoding="utf-8") as replays:
-        for line in replays:
-            if num_records is not None and written >= num_records:
-                break
-            replay = json.loads(line)
-            tag, log = replay["id"], replay["log"]
-            if not team_sheets_have_natures(log):
-                skipped += 1
-                continue
-            try:
-                writer.add(process_log(tag, log, role))
+    for path in replay_files(formats):
+        print(f"Converting {path.name}")
+        with open(path, "r", encoding="utf-8") as replays:
+            for line in replays:
+                if num_replays is not None and written >= num_replays:
+                    break
+                replay = json.loads(line)
+                tag, log = replay["id"], replay["log"]
+                if not team_sheets_have_natures(log):
+                    skipped += 1
+                    continue
+                try:
+                    # Both sides are converted before either is written, so a replay is either
+                    # fully in the dataset (both records) or not at all
+                    records = [process_log(tag, log, role) for role in ("p1", "p2")]
+                except SkippedReplay:
+                    skipped += 1
+                    continue
+                except Exception as e:
+                    num_errors += 1
+                    print(f"{tag}: {type(e).__name__}: {e}")
+                    traceback.print_exc(limit=2)
+                    continue
+                for record in records:
+                    writer.add(record)
                 written += 1
-            except SkippedReplay:
-                skipped += 1
-            except Exception as e:
-                num_errors += 1
-                print(f"{tag}: {type(e).__name__}: {e}")
-                traceback.print_exc(limit=2)
     writer.close()
-    print(f"Wrote {written} battles in {writer.shard_index} shards to {out_dir}, skipped {skipped} replays, {num_errors} errors")
+    compute_stats(out_dir)
+    print(
+        f"Wrote {written} replays ({2 * written} records) in {writer.shard_index} shards to {out_dir}, "
+        f"skipped {skipped} replays, {num_errors} errors"
+    )
 
 
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Convert replays into the sharded NumPy dataset")
+    parser = argparse.ArgumentParser(description="Convert scraped replays into the sharded NumPy dataset")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[2] / "data" / "dataset")
-    parser.add_argument("--limit", type=int, default=None, help="stop after this many battles")
+    parser.add_argument("--limit", type=int, default=None, help="stop after this many replays")
+    parser.add_argument("--formats", nargs="+", default=None, help="only these formats (default: all files)")
     args = parser.parse_args()
-    main(args.out, args.limit)
+    main(args.out, args.limit, args.formats)

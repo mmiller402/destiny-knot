@@ -1,377 +1,137 @@
-### Move Encoder
+# Destiny Knot model architecture
 
-**Inputs:**
-- id
-- target
-- type
-- power_scaled_by_250
-- accuracy_scaled_by_100
-- category.physical
-- category.special
-- category.status
-- priority
-- crit_ratio
-- recoil_or_drain (negative if recoil, positive if drain)
-- force_switch
-- self_switch
-- pp_fraction
-- is_last_used
+Two PyTorch networks share one set of entity encoders:
 
-**Layers:**
-- Move base embedder: move.id -> 6D vector
-- Move target embedder: move.target -> 3D vector
-- Move type embedder: move.type -> 3D vector
-- Concatenate: embedding vectors + other inputs -> 23D vector
-- Dense: 21D vector -> 32D vector (relu activation)
-- Dense: 32D vector -> 32D vector (relu activation)
+- **Team preview network**: picks leads and back from the 12 open team sheets, and estimates win chance.
+- **Battle network**: picks an action for each active Pokemon, estimates win chance, predicts the
+  opponent's actions, and guesses which unrevealed opponent Pokemon were brought.
 
-**Output:**
-- 32D latent vector
+Both are trained first by imitating human play from the replay dataset (DATASET.md), then used as
+the policy prior and value estimate for Monte Carlo tree search (MCTS), AlphaZero-style.
 
-### Pokemon Encoder
+## Decisions
 
-**Inputs:**
-- ability.id
-- item.id
-- type_1_id (Discrete integer element token, 0 to 18)
-- type_2_id (Discrete integer element token, 0 to 18; points to None padding if single-type)
-- tera_type_id (Discrete integer element token, 0 to 18)
-- move_1_in
-- move_2_in
-- move_3_in
-- move_4_in
-- base_stat.hp_scaled_by_255
-- base_stat.atk_scaled_by_255
-- base_stat.def_scaled_by_255
-- base_stat.spa_scaled_by_255
-- base_stat.spd_scaled_by_255
-- base_stat.spe_scaled_by_255
-- ability.stat_multiplier
-- ability.stat_targeted
-- ability.priority_shift
-- ability.blocks_priority
-- item.stat_multiplier
-- item.stat_targeted
-- item.hp_delta
-- item.is_consumable
-- current_damage_from_bug through current_damage_from_stellar (19 dynamic elements; updates live upon Terastallization)
-- weight_scaled_by_1000
+| # | Decision | Choice |
+|---|---|---|
+| 1 | IDs | Each ID gets a small learned vector **alongside** its numeric feature row |
+| 2 | Battle trunk | Transformer over Pokemon, field and side tokens |
+| 3 | Networks | Separate team preview and battle networks sharing entity encoders |
+| 4 | Doubles actions | Slot a chooses first; slot b sees slot a's choice |
+| 5 | Labels | Train the policy on fully and partly observed actions; skip hidden, forced and no-decision slots (value training still uses every state) |
+| 6 | Forfeits | A forfeit is a loss for the player who forfeited |
+| 7 | Opponent modelling | Opponent action head + belief head; convert both players' sides of every replay |
+| 8 | Team preview output | Leads in order (slot a, slot b); back as an unordered pair |
+| 9 | Scaling | Per-column mean/std from the training data, applied in the loader |
+| 10 | Ratings | Both players' ratings (with known flags) are inputs; at play time Destiny Knot's own rating is set high |
 
-**Layers:**
-- Ability embedder: ability.id -> 4D vector
-- Item embedder: item.id -> 4D vector
-- Shared base type embedder: type_1_id -> 4D latent vector A
-- Shared base type embedder (weight-tied): type_2_id -> 4D latent vector B
-- Base type pooling: Element-wise sum of vector A + vector B -> 4D permutation-invariant type vector
-- Tera type embedder: tera_type_id -> 4D latent vector
-- Static move encoder: 4xmove -> 4x16D latent vector
-- Move encoder multi-head self-attention pooling: 4x16D vector -> 16D vector
-- Concatenate: identity embedding vectors (4D ability + 4D item + 4D base type + 4D tera) + moves vector (16D) + other primitive inputs (32D) -> 68D vector
-- Dense: 68D vector -> 64D vector (relu activation)
-- Dense: 64D vector -> 32D vector (relu activation)
+## Inputs and scaling
 
-**Output:**
-- 32D latent vector
+- Inputs are the dataset arrays joined with the feature tables by code (`dataset.feature_matrices`):
+  moves (385 columns), items (147), abilities (240), effects and statuses (31), conditions (64).
+- Every numeric input column is standardized with mean/std computed once over the training split and
+  saved with the dataset (`data/dataset/stats/`). Columns with zero spread get std = 1. Flags stay 0/1.
+- Unknown values arrive as 0 plus a `known` flag; the flag is always an input next to the value.
+- Team-sheet order is arbitrary, so no slot-index embedding is used. Pokemon are told apart by their
+  side (self / opponent) and position (active a / active b / bench / fainted / not brought / unknown).
 
-## Team Preview Flow
+## Entity encoders (shared)
 
+Each returns a vector of width `d_model` (sizes are set during training).
 
+| Encoder | Input | Notes |
+|---|---|---|
+| `MoveEncoder` | move feature row + move ID vector | static, cached per move code |
+| `MoveStateEncoder` | `MoveEncoder` output + PP, PP known, max PP, last used, disabled | per Pokemon per move |
+| `AbilityEncoder` / `ItemEncoder` | feature row + ID vector | item code 0 uses the `null` row |
+| `EffectEncoder` | effect or status feature row + ID vector + count | used for volatile effects and major status |
+| `ConditionEncoder` | condition feature row + ID vector (one ID table per kind) + turns / stacks | weather, terrain, field effects, side conditions |
+| `SheetEncoder` | species ID vector, type vectors (summed), base stats, level-50 stat ranges, nature multipliers, weight, level, gender, `AbilityEncoder`, `ItemEncoder`, attention pooling over its 4 `MoveEncoder` outputs (padding masked), Mega form (same species/type/stat/ability inputs, with a present flag) | one per team-sheet Pokemon; reused by both networks |
+| `BattlePokemonEncoder` | `SheetEncoder` output + knowledge (brought, revealed, position, known) + battle details: current form (species, types, base stats, stat ranges, Mega, ability, item, item lost), HP %, status (`EffectEncoder`), status counter, 7 boosts, active effects (attention pooling over up to 8, padding masked), first turn, protect counter, must recharge, preparing, last move (`MoveEncoder`) | battle details are zero when `known` = 0 |
 
+## Team preview network
 
-### Static move encoder:
+```
+12 x SheetEncoder ──┐
+context token ──────┼──► Transformer (team preview weights) ──► 12 Pokemon outputs + summary
+ (ratings + flags)  ┘
+```
 
-**Inputs:**
-- id
-- target
-- type
-- power_scaled_by_250
-- accuracy_scaled_by_100
-- category.physical
-- category.special
-- category.status
-- priority
-- crit_ratio
-- recoil_or_drain (negative if recoil, positive if drain)
-- force_switch
-- self_switch
+Heads:
+- **Leads** (pointer over own 6): query from the summary picks slot a; a second query that also sees
+  the slot-a pick chooses slot b from the remaining 5.
+- **Back** (pointer over the remaining 4, unordered): two picks; the loss sums both pick orders,
+  `-log(P(x, y) + P(y, x))`. Rows whose back is unknown (`battle_tp_back_known` = 0) are skipped.
+- **Value**: P(win) from the summary.
+- **Opponent leads/back**: the same heads over the opponent's 6, trained on the opponent's actual
+  leads and revealed back Pokemon.
 
-**Layers:**
-- Move base embedder: move.id -> 6D vector
-- Move target embedder: move.target -> 3D vector
-- Move type embedder: move.type -> 3D vector
-- Concatenate: embedding vectors + other inputs -> 21D vector
-- Dense: 21D vector -> 32D vector (relu activation)
-- Dense: 32D vector -> 16D vector (relu activation)
+## Battle network
 
-**Output:**
-- 16D latent vector
+```
+12 x BattlePokemonEncoder ──┐
+field token ────────────────┤   field token: weather, terrain, field effects (ConditionEncoder,
+2 x side token ─────────────┼──► Transformer ──►  attention-pooled), turn, decision type, ratings + flags
+summary token (learned) ────┘    side token: side conditions (pooled), Mega used
+```
 
-### Static pokemon encoder
+### Policy head (per active slot, 47 options)
 
-**Inputs:**
-- ability.id
-- item.id
-- type_1_id (Discrete integer element token, 0 to 18)
-- type_2_id (Discrete integer element token, 0 to 18; points to None padding if single-type)
-- tera_type_id (Discrete integer element token, 0 to 18)
-- move_1_in
-- move_2_in
-- move_3_in
-- move_4_in
-- base_stat.hp_scaled_by_255
-- base_stat.atk_scaled_by_255
-- base_stat.def_scaled_by_255
-- base_stat.spa_scaled_by_255
-- base_stat.spd_scaled_by_255
-- base_stat.spe_scaled_by_255
-- ability.stat_multiplier
-- ability.stat_targeted
-- ability.priority_shift
-- ability.blocks_priority
-- item.stat_multiplier
-- item.stat_targeted
-- item.hp_delta
-- item.is_consumable
-- current_damage_from_bug through current_damage_from_stellar (19 dynamic elements; updates live upon Terastallization)
-- weight_scaled_by_1000
+Option vectors are built from the trunk outputs:
 
-**Layers:**
-- Ability embedder: ability.id -> 4D vector
-- Item embedder: item.id -> 4D vector
-- Shared base type embedder: type_1_id -> 4D latent vector A
-- Shared base type embedder (weight-tied): type_2_id -> 4D latent vector B
-- Base type pooling: Element-wise sum of vector A + vector B -> 4D permutation-invariant type vector
-- Tera type embedder: tera_type_id -> 4D latent vector
-- Static move encoder: 4xmove -> 4x16D latent vector
-- Move encoder multi-head self-attention pooling: 4x16D vector -> 16D vector
-- Concatenate: identity embedding vectors (4D ability + 4D item + 4D base type + 4D tera) + moves vector (16D) + other primitive inputs (32D) -> 68D vector
-- Dense: 68D vector -> 64D vector (relu activation)
-- Dense: 64D vector -> 32D vector (relu activation)
+| Option index | Vector |
+|---|---|
+| 0 pass | learned pass vector |
+| 1-6 switch | trunk output of the team-sheet Pokemon switched in |
+| 7-26 move m on target t | MLP(acting Pokemon output, `MoveStateEncoder` output for move m, target vector, target-position vector) |
+| 27-46 Mega + move | as above plus the acting Pokemon's Mega form vector and a Mega flag |
 
-**Output:**
-- 32D latent vector
+Target vector = trunk output of the Pokemon in that position (ally or opponent a/b), or a learned
+"no target" vector for spread / self moves.
 
-### Player/Opponent Team Preview Selector
+- Query = MLP(summary output, acting Pokemon output, partner's chosen-action vector). For slot a the
+  partner vector is a learned "not chosen yet" vector; for slot b it is slot a's chosen option vector
+  (the label during training, the sampled/searched action during play).
+- Score = query · option / sqrt(d); illegal options (`decision_action_legal` = 0) are masked out; softmax.
 
-**Inputs:**
-- p_pokemon_keys (6x32D latent vector matrix; computed exactly once at turn zero initialization)
-- p_leads_onehot (Static 2x6D selection tensor tracking choices; padded with zeros if unselected)
-- p_leads_padding_mask (Static 2D boolean mask indicating valid vs. padded choices)
-- p_bench_onehot (Static 2x6D selection tensor tracking choices; padded with zeros if unselected)
-- p_bench_padding_mask (Static 2D boolean mask indicating valid vs. padded choices)
-- o_pokemon_keys (6x32D latent vector matrix; computed exactly once at turn zero initialization)
-- o_leads_onehot (Static 2x6D selection tensor tracking choices; padded with zeros if unselected)
-- o_leads_padding_mask (Static 2D boolean mask indicating valid vs. padded choices)
-- o_bench_onehot (Static 2x6D selection tensor tracking choices; padded with zeros if unselected)
-- o_bench_padding_mask (Static 2D boolean mask indicating valid vs. padded choices)
-- gimmick.mega (binary true if gimmick active)
-- gimmick.z_move (binary true if gimmick active)
-- gimmick.dynamax (binary true if gimmick active)
-- gimmick.tera (binary true if gimmick active)
-- o_rating_scaled_by_2000
+### Other battle heads
 
-**Layers:**
-- Static p_pokemon multi-head self-attention + global avg pooling: Reuse pre-computed 6x32D latent keys -> 6x32D vector -> 32D vector
-- Static p_pokemon_lead extractor: Batch matrix multiplication (MatMul) of p_leads_onehot x 6x32D keys -> Locked static 2x32D latent vector matrix
-- Static p_pokemon_lead multi-head self-attention pooling with padding mask: 2x32D latent vector matrix -> Apply p_leads_padding_mask to raw attention scores (subtract 1e9 from empty slots) -> Softmax -> 32D vector
-- Static p_pokemon_bench extractor: Batch matrix multiplication (MatMul) of p_bench_onehot x 6x32D keys -> Locked static 2x32D latent vector matrix
-- Static p_pokemon_bench multi-head self-attention pooling with padding mask: 2x32D latent vector matrix -> Apply p_bench_padding_mask to raw attention scores (subtract 1e9 from empty slots) -> Softmax -> 32D vector
-- Static o_pokemon multi-head self-attention + global avg pooling: Reuse pre-computed 6x32D latent keys -> 6x32D vector -> 32D vector
-- Static o_pokemon_lead extractor: Batch matrix multiplication (MatMul) of o_leads_onehot x 6x32D keys -> Locked static 2x32D latent vector matrix
-- Static o_pokemon_lead multi-head self-attention pooling with padding mask: 2x32D latent vector matrix -> Apply o_leads_padding_mask to raw attention scores (subtract 1e9 from empty slots) -> Softmax -> 32D vector
-- Static o_pokemon_bench extractor: Batch matrix multiplication (MatMul) of o_bench_onehot x 6x32D keys -> Locked static 2x32D latent vector matrix
-- Static o_pokemon_bench multi-head self-attention pooling with padding mask: 2x32D latent vector matrix -> Apply o_bench_padding_mask to raw attention scores (subtract 1e9 from empty slots) -> Softmax -> 32D vector
-- Global context concatenation: p_pokemon pool + o_pokemon pool + static inputs -> 69D vector
-- Player context concatenation: global context + p_lead pool + p_bench pool -> 133D vector
-- Opponent context concatenation: global context + o_lead pool + o_bench pool -> 133D vector
-- p_pokemon query dense x2: 133D vector (player context) -> 64D vector -> 32D vector (relu activations)
-- p_pokemon scores: 32D query vector x 6x32D pre-computed key vector -> 6D vector
-- p_pokemon choices mask + softmax: softmax(((p_leads_onehot summed across selection rows + p_bench_onehot summed across selection rows) * -1e9) + p_pokemon scores) -> 6D vector
-- o_pokemon query dense x2: 133D vector (opponent context) -> 64D vector -> 32D vector (relu activations)
-- o_pokemon scores: 32D query vector x 6x32D pre-computed key vector -> 6D vector
-- o_pokemon choices mask + softmax: softmax(((o_leads_onehot summed across selection rows + o_bench_onehot summed across selection rows) * -1e9) + o_pokemon scores) -> 6D vector
+- **Value**: P(win) from the summary output.
+- **Opponent policy**: same option construction from the opponent's side, predicting the opponent's
+  actions this turn from the POV player's information.
+- **Belief**: for each opponent Pokemon not yet revealed, P(brought), used to fill in hidden
+  information before MCTS searches.
 
-**Outputs:**
-- Classification probability distribution of most probable next slot choice for player (6D vector)
-- Classification probability distribution of most probable next slot choice for opponent (6D vector)
+## Losses
 
+| Head | Target | Rows used |
+|---|---|---|
+| Battle policy | `-log p(label)` when the index is known; for a partly observed action, `-log` of the summed probability of the legal options consistent with what was seen (move, target, Mega) | `move` / `switch` kinds, and `hidden` actions whose move is named (e.g. blocked by Armor Tail). Skipped: other `hidden`, `forced`, `no_decision`, `forfeit`, and the rare labels the rebuilt mask calls illegal |
+| Battle value | binary cross-entropy vs. `battle_won` | every decision |
+| Team preview leads / back | pointer losses above | every battle (back only when known) |
+| Team preview value | binary cross-entropy vs. `battle_won` | every battle |
+| Opponent policy / leads / back | as for the player's heads | wherever the opponent's action is observed |
+| Belief | binary cross-entropy vs. whether the Pokemon was brought (known by the end of the game) | unrevealed opponent Pokemon whose brought status is known by the end |
 
-## In-Game Flow
+Forfeits need no special case: `battle_won` is already 0 for the player who forfeited.
 
-### Dynamic Move Encoder:
-**Inputs:**
-- Static move inputs (16D latent vector from pre-computed static trunk)
-- pp_fraction
-- is_last_used
+## Use in MCTS
 
-**Layers:**
-- Concatenate: static latent vector (16D) + dynamic vars (2D) -> 18D vector
-- Dense: 18D vector -> 32D vector (relu activation)
+- Policy prior for a joint doubles action: P(a) x P(b | a).
+- Opponent prior from the opponent policy head; hidden opponent Pokemon sampled from the belief head.
+- Leaf evaluation from the value head.
+- MCTS needs a battle simulator to step positions (local Showdown server or poke-env); that is
+  outside these networks.
 
-**Outputs:**
-- 32D latent vector
+## Dataset support (done, see DATASET.md)
 
-### Static in-game effect encoder:
-**Inputs:**
-- id (Discrete integer effect token, 0 to 201; points to None padding if slot is empty)
-- turns_remaining_scaled_by_5 (Stays 1.0 for indefinite effects)
-- prevents_switching
-- hp_delta_per_turn_scaled (Negative for damage over time, positive for healing)
+1. Both players' sides of every replay are converted (`battle_pov`).
+2. The opponent's observed actions are on each decision row (`decision_opp_action_*`), including
+   `opponent_force_switch` rows where only the opponent replaces a Pokemon.
+3. Belief labels: `battle_opp_brought_final`.
+4. Per-column mean/std from the training split in `data/dataset/stats/`.
+5. Train / validation / test split, 90 / 5 / 5 by best-of-3 set (`battle_split`).
 
-**Layers:**
-- Effect ID embedder: effect.id -> 6D latent vector (None padding locked to zeros)
-- Concatenate: embedding vector + other inputs -> 9D vector
-- Dense: 9D vector -> 8D vector (relu activation)
+## Left for training time
 
-**Output:**
-- 8D latent vector
-
-### Base/Bench Pokemon Encoder:
-**Inputs:**
-- Static pokemon inputs (32D latent vector from pre-computed static trunk)
-- hp_fraction
-- status.brn
-- status.fnt
-- status.frz_turns_scaled_by_4 (Starting at 0.25 for first freeze turn, counting up)
-- status.par
-- status.psn
-- status.slp_turns_scaled_by_3 (Starting at 1.0 for first sleep turn, counting down)
-- status.tox
-- first_turn
-- is_terastallized
-- is_mega
-
-**Layers:**
-- Concatenate: static latent vector (32D) + dynamic vars (11D) -> 43D vector
-- Dense: 43D vector -> 32D vector (relu activation)
-
-**Outputs:**
-- 32D latent vector
-
-### Active Pokemon Encoder:
-**Inputs:**
-- Base pokemon inputs (32D latent vector from Base/Bench Encoder)
-- Up to 6 pokemon effect inputs (Capped at 6 fixed rows; padded with zeros if slots are empty)
-- effect_padding_mask (6D boolean tracking array for valid vs. padded effects)
-- boost.accuracy_scaled_by_6
-- boost.atk_scaled_by_6
-- boost.def_scaled_by_6
-- boost.evasion_scaled_by_6
-- boost.spa_scaled_by_6
-- boost.spd_scaled_by_6
-- boost.spe_scaled_by_6
-- protect_counter_scaled_by_4 (Number of consecutive protects)
-- must_recharge
-- preparing
-- is_dynamaxed
-
-**Layers:**
-- Effect encoders: 6xeffects -> 6x8D latent vector matrix
-- Effect multi-head self-attention pooling: 6x8D matrix -> Apply effect_padding_mask to raw attention scores (subtract 1e9 from empty slots) -> Softmax -> Global Average Pooling -> 8D vector
-- Concatenate: base pokemon latent vector (32D) + effect pooled vector (8D) + dynamic vars (12D) -> 52D vector
-- Dense: 52D vector -> 32D vector (relu activation)
-
-**Outputs:**
-- 32D latent vector
-
-### Active Side Encoder:
-**Inputs:**
-- gimmick.mega_used
-- gimmick.z_move_used
-- gimmick.dynamax_used
-- gimmick.tera_used
-- condition.unknown
-- condition.aurora_veil_turns_active_scaled_by_8
-- condition.fire_pledge_turns_active_scaled_by_8
-- condition.g_max_cannonade_turns_active_scaled_by_8
-- condition.g_max_steelsurge_turns_active_scaled_by_8
-- condition.g_max_vine_lash_turns_active_scaled_by_8
-- condition.g_max_volcalith_turns_active_scaled_by_8
-- condition.g_max_wildfire_turns_active_scaled_by_8
-- condition.grass_pledge_turns_active_scaled_by_8
-- condition.light_screen_turns_active_scaled_by_8
-- condition.lucky_chant_turns_active_scaled_by_8
-- condition.mist_turns_active_scaled_by_8
-- condition.reflect_turns_active_scaled_by_8
-- condition.safeguard_turns_active_scaled_by_8
-- condition.spikes
-- condition.stealth_rock
-- condition.sticky_web
-- condition.tailwind_turns_active_scaled_by_8
-- condition.toxic_spikes_1_stack
-- condition.toxic_spikes_2_stack
-- condition.water_pledge_turns_active_scaled_by_8
-
-**Layers:**
-- Dense: 25D vector -> 16D latent vector (relu activation)
-
-**Outputs:**
-- 16D latent vector
-
-### Pokemon Action Encoder:
-**Inputs:**
-- Action type identifier (Discrete integer token: 1=Move, 2=Switch)
-- Dynamic move latent vector (32D vector from Dynamic Move Encoder; zeros if switching)
-- Target pokemon latent vector (32D vector from active field slots; points to None padding vector of zeros if spread/all/none move)
-- Target position index (4D coordinate tracking vector indicating directionality on the board)
-- Bench pokemon latent vector (32D vector from Base/Bench Encoder; zeros if attacking)
-
-**Layers:**
-- Move action feature compiler: Concatenate(Dynamic move latent vector + Target pokemon latent vector + Target position index) -> 68D vector -> Dense (68D -> 32D relu) -> 32D move key vector
-- Switch action feature compiler: Concatenate(Bench pokemon latent vector + 32D Zero Padding + Target position index) -> 68D vector -> Dense (68D -> 32D relu) -> 32D switch key vector
-- Dynamic bypass gate: Selects move key vector or switch key vector based on the action type identifier token
-
-**Outputs:**
-- 32D baseline action latent vector (Populates the 22 row slots of the master action matrix)
-
-### Action Selector:
-**Inputs:**
-- p_side input
-- o_side input
-- 2 p_pokemon_bench inputs (base)
-- p_pokemon_active_current inputs (inputs for pokemon you are currently choosing for)
-- p_pokemon_active_other inputs (inputs for other active pokemon)
-- p_pokemon_active_other action latent vector (32D vector from Pokemon Action Encoder; zeroes if this is first pokemon)
-- is_second_attacker (Binary index flag: 1.0 if this slot is selecting second, 0.0 if selecting first)
-- 2 o_pokemon_bench inputs (base)
-- o_pokemon_active_current inputs (inputs for pokemon you are currently choosing for)
-- o_pokemon_active_other inputs (inputs for other active pokemon)
-- o_pokemon_active_other action latent vector (zeroes if this is first pokemon)
-- weather.id
-- Up to 4 field effect id's
-- battle.reviving
-- battle.commanding
-- o_rating_scaled_by_2000
-- action_registry_ids (22x32D matrix generated by the Pokemon Action Encoder; tracks 20 move permutations + 2 switch options)
-- legal_action_mask (44D binary tracking layer; 1.0 for valid options, 0.0 for illegal pathways or spent gimmicks)
-
-**Layers:**
-- p_side encoder: p_side input -> 16D latent vector
-- o_side encoder: o_side input -> 16D latent vector
-- p_pokemon_active_current encoder: p_pokemon_active_current -> 32D latent vector
-- p_pokemon_active_other encoder: p_pokemon_active_other -> 32D latent vector
-- p_pokemon_active global average pooling: 32D latent vector x 32D latent vector -> 32D vector
-- p_pokemon_bench encoder + global average pooling: p_pokemon_benchx2 -> 2x32D latent vector -> 32D vector
-- o_pokemon_active_current encoder: o_pokemon_active_current -> 32D latent vector
-- o_pokemon_active_other encoder: o_pokemon_active_other -> 32D latent vector
-- o_pokemon_active global average pooling: 32D latent vector x 32D latent vector -> 32D vector
-- o_pokemon_bench encoder + global average pooling: o_pokemon_benchx2 -> 2x32D latent vector -> 32D vector
-- Weather embedder: weather.id -> 4D latent vector
-- Field effect embedders + global average pooling: 4xeffect.id -> 4x6D latent vector -> 6D vector
-- Global context concatenation: p_side vector (16D) + o_side vector (16D) + p_pokemon_active (32D) + o_pokemon_active (32D) + p_pokemon_bench (32D) + o_pokemon_bench (32D) + weather latent vector (4D) + field effect vector (6D) + other battle inputs (7D) -> 177D vector
-- Player context concatenation: global context (177D) + p_pokemon_active_current (32D) + p_pokemon_active_other (32D) + p_pokemon_active_other action (32D) + is_second_attacker (1D) -> 242D vector
-- p_action query dense: 242D vector -> 64D -> 32D vector (relu activations) -> 32D Strategic Query Vector (Q)
-- Gimmick embedding projector: Reads the available gimmick type context -> 32D Gimmick Modifier Vector (G)
-- Master double-registry matrix expansion: action_registry_ids (22x32D) + G (1x32D via broadcast addition) -> 22x32D Augmented Key Matrix
-- Combination stacking: Concatenate baseline matrix layers with the Augmented Key Matrix along the row axis -> 44x32D Master Action Keys Matrix (K)
-- p_action scores calculation: 32D Query Vector (Q) x 44x32D Master Action Keys Matrix (K) -> 44D raw score vector
-- p_action mask/softmax: softmax(((1.0 - legal_action_mask) * -1e9) + 44D raw score vector) -> 44D vector
-
-- Opponent context concatenation: global context (177D) + o_pokemon_active_current (32D) + o_pokemon_active_other (32D) + o_pokemon_active_other action (32D) -> 241D vector
-- o_action query dense: 241D vector -> 64D -> 32D vector (relu activations) -> 32D Strategic Query Vector (Q)
-- o_action scores calculation: 32D Query Vector (Q) x 44x32D Master Action Keys Matrix (K) -> 44D raw score vector
-- o_action mask/softmax: softmax(((1.0 - legal_action_mask) * -1e9) + 44D raw score vector) -> 44D vector
-
-**Outputs:**
-- Joint action choice selection probability distribution for the player across normal and gimmick-augmented configurations (44D vector)
-- Joint action choice selection probability distribution for the opponent across normal and gimmick-augmented configurations (44D vector)
+Layer widths and counts, attention heads, optimizer and schedule, and how strongly each loss is
+weighted.

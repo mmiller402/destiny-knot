@@ -19,6 +19,7 @@ Side index 0 = the POV player ("self"), 1 = the opponent. Pokemon slots 0-5 foll
 team sheet's order; action / team preview slot numbers are 1-6 (0 = none).
 """
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -38,8 +39,22 @@ NATURE_STATS = STATS[1:]
 BATTLES_PER_SHARD = 2000
 
 # dtype for every array (leading battle / decision dimension not included in shapes)
+SPLITS = ["train", "validation", "test"]  # battle_split codes 0 / 1 / 2
+
+
+def split_of(set_id: str) -> int:
+    """90 / 5 / 5 train / validation / test split by best-of-3 set: every game of a set, and
+    both players' sides of each game, land in the same split."""
+    bucket = int(hashlib.md5(set_id.encode("utf-8")).hexdigest(), 16) % 100
+    return 0 if bucket < 90 else 1 if bucket < 95 else 2
+
+
 BATTLE_FIELDS: dict[str, tuple[tuple, str]] = {
     "id": ((), "<U64"),
+    "pov": ((), "int8"),  # 1 = the record is from p1's side, 2 = from p2's side
+    "set_id": ((), "<U96"),
+    "split": ((), "int8"),
+    "opp_brought_final": ((N_SLOTS,), "int8"),  # belief labels ('brought' codes), known by game end
     "rating": ((2,), "float32"),
     "rating_known": ((2,), "uint8"),
     "won": ((), "uint8"),
@@ -121,23 +136,29 @@ DECISION_FIELDS: dict[str, tuple[tuple, str]] = {
     "move_max_pp": ((*_P, N_MOVES), "int8"),
     "move_last_used": ((*_P, N_MOVES), "uint8"),
     "move_disabled": ((*_P, N_MOVES), "uint8"),
-    # actions, one per active slot (a, b)
-    "action_kind": ((2,), "int8"),
-    "action_observed_kind": ((2,), "int8"),  # for forced actions: what was seen
-    "action_reason": ((2,), "int8"),
-    "action_index": ((2,), "int8"),
-    "action_index_known": ((2,), "uint8"),
-    "action_move": ((2,), "int16"),
-    "action_move_slot": ((2,), "int8"),
-    "action_move_slot_known": ((2,), "uint8"),
-    "action_target": ((2,), "int8"),
-    "action_target_known": ((2,), "uint8"),
-    "action_mega": ((2,), "uint8"),
-    "action_mega_known": ((2,), "uint8"),
-    "action_switch_to": ((2,), "int8"),
-    "action_illegal_per_mask": ((2,), "uint8"),
-    "action_legal": ((2, ACTION_SPACE_SIZE), "uint8"),
 }
+
+# Actions, one per active slot (a, b): `action_*` for the POV player, `opp_action_*` for the
+# opponent (labels for the opponent heads; targets are relative to the acting side).
+ACTION_FIELDS: dict[str, tuple[tuple, str]] = {
+    "kind": ((2,), "int8"),
+    "observed_kind": ((2,), "int8"),  # for forced actions: what was seen
+    "reason": ((2,), "int8"),
+    "index": ((2,), "int8"),
+    "index_known": ((2,), "uint8"),
+    "move": ((2,), "int16"),
+    "move_slot": ((2,), "int8"),
+    "move_slot_known": ((2,), "uint8"),
+    "target": ((2,), "int8"),
+    "target_known": ((2,), "uint8"),
+    "mega": ((2,), "uint8"),
+    "mega_known": ((2,), "uint8"),
+    "switch_to": ((2,), "int8"),
+    "illegal_per_mask": ((2,), "uint8"),
+    "legal": ((2, ACTION_SPACE_SIZE), "uint8"),
+}
+for _prefix in ("action", "opp_action"):
+    DECISION_FIELDS.update({f"{_prefix}_{name}": spec for name, spec in ACTION_FIELDS.items()})
 
 
 def _empty(fields: dict[str, tuple[tuple, str]]) -> dict[str, np.ndarray]:
@@ -175,6 +196,11 @@ class Encoder:
     def battle(self, record: dict) -> dict[str, np.ndarray]:
         b = _empty(BATTLE_FIELDS)
         b["id"] = np.array(record["battle_id"], dtype="<U64")
+        b["pov"] = int(record["pov"][1])
+        b["set_id"] = np.array(record["set_id"], dtype="<U96")
+        b["split"] = split_of(record["set_id"])
+        for slot, status in record["opponent_brought_final"].items():
+            b["opp_brought_final"][slot - 1] = self.v["brought"].code(status)
         for i, side in enumerate(SIDES):
             b["rating"][i], b["rating_known"][i] = _known(record["ratings"].get(side))
         outcome = record["outcome"]
@@ -243,21 +269,25 @@ class Encoder:
             for mon in side_state["pokemon"]:
                 self._pokemon(d, s, mon)
 
-        for a, action in enumerate(decision["actions"]):
-            d["action_kind"][a] = self.v["action_kinds"].code(action["kind"])
-            if "observed_kind" in action:
-                d["action_observed_kind"][a] = self.v["action_kinds"].code(action["observed_kind"])
-            d["action_reason"][a] = self._reason(action.get("reason"))
-            d["action_index"][a], d["action_index_known"][a] = _known(action.get("index"))
-            if action.get("move"):
-                d["action_move"][a] = self.v["moves"].code(action["move"])
-            d["action_move_slot"][a], d["action_move_slot_known"][a] = _known(action.get("move_slot"))
-            d["action_target"][a], d["action_target_known"][a] = _known(action.get("target"))
-            d["action_mega"][a], d["action_mega_known"][a] = _known(action.get("mega"))
-            d["action_switch_to"][a] = action.get("switch_to") or 0
-            d["action_illegal_per_mask"][a] = action["illegal_per_mask"]
-            d["action_legal"][a] = action["legal"]
+        self._actions(d, "action", decision["actions"])
+        self._actions(d, "opp_action", decision["opponent_actions"])
         return d
+
+    def _actions(self, d: dict, prefix: str, actions: list[dict]):
+        for a, action in enumerate(actions):
+            d[f"{prefix}_kind"][a] = self.v["action_kinds"].code(action["kind"])
+            if "observed_kind" in action:
+                d[f"{prefix}_observed_kind"][a] = self.v["action_kinds"].code(action["observed_kind"])
+            d[f"{prefix}_reason"][a] = self._reason(action.get("reason"))
+            d[f"{prefix}_index"][a], d[f"{prefix}_index_known"][a] = _known(action.get("index"))
+            if action.get("move"):
+                d[f"{prefix}_move"][a] = self.v["moves"].code(action["move"])
+            d[f"{prefix}_move_slot"][a], d[f"{prefix}_move_slot_known"][a] = _known(action.get("move_slot"))
+            d[f"{prefix}_target"][a], d[f"{prefix}_target_known"][a] = _known(action.get("target"))
+            d[f"{prefix}_mega"][a], d[f"{prefix}_mega_known"][a] = _known(action.get("mega"))
+            d[f"{prefix}_switch_to"][a] = action.get("switch_to") or 0
+            d[f"{prefix}_illegal_per_mask"][a] = action["illegal_per_mask"]
+            d[f"{prefix}_legal"][a] = action["legal"]
 
     def _pokemon(self, d: dict, s: int, mon: dict):
         p = mon["slot"] - 1
@@ -391,3 +421,132 @@ def feature_matrices(vocabs: dict[str, Vocab]) -> dict[str, tuple[list[str], np.
 
 def load_dataset_vocabs(root: Path) -> dict[str, Vocab]:
     return load_vocabs(root / "vocab")
+
+
+# ---------------------------------------------------------------------------
+# Normalization stats (decision 9: per-column mean / std from the training split)
+# ---------------------------------------------------------------------------
+
+# Continuous arrays: name -> (array whose nonzero entries mark valid values, or None for every
+# row; number of trailing feature dimensions that get their own mean / std). Values are pooled
+# over battles / decisions, sides, Pokemon and moves. Codes and 0/1 flags are not normalized.
+STAT_FIELDS: dict[str, tuple[str | None, int]] = {
+    "battle_rating": ("battle_rating_known", 0),
+    "battle_sheet_base_stats": ("battle_sheet_present", 1),
+    "battle_sheet_stat_range": ("battle_sheet_present", 2),
+    "battle_sheet_nature_mult": ("battle_sheet_present", 1),
+    "battle_sheet_weight": ("battle_sheet_present", 0),
+    "battle_sheet_level": ("battle_sheet_present", 0),
+    "battle_sheet_mega_base_stats": ("battle_sheet_mega_present", 1),
+    "battle_sheet_mega_stat_range": ("battle_sheet_mega_present", 2),
+    "battle_sheet_mega_weight": ("battle_sheet_mega_present", 0),
+    "decision_turn": (None, 0),
+    "decision_weather_turns": ("decision_weather", 0),
+    "decision_terrain_turns": ("decision_terrain", 0),
+    "decision_field_effect_turns": ("decision_field_effects", 0),
+    "decision_side_condition_turns": ("decision_side_conditions", 0),
+    "decision_side_condition_stacks": ("decision_side_conditions", 0),
+    "decision_base_stats": ("decision_known", 1),
+    "decision_stat_range": ("decision_known", 2),
+    "decision_hp_percent": ("decision_known", 0),
+    "decision_status_counter": ("decision_known", 0),
+    "decision_boosts": ("decision_known", 1),
+    "decision_effect_counts": ("decision_effects", 0),
+    "decision_protect_counter": ("decision_known", 0),
+    "decision_move_pp": ("decision_move_pp_known", 0),
+    "decision_move_max_pp": ("decision_move_pp_known", 0),
+}
+
+# Feature-table vocabularies -> (code array, mask array or None) whose occurrences in the
+# training split weight the table's column stats
+TABLE_OCCURRENCES: dict[str, list[tuple[str, str | None]]] = {
+    "moves": [("battle_sheet_moves", None)],
+    "items": [("battle_sheet_item", "battle_sheet_present"), ("decision_item", "decision_known")],
+    "abilities": [
+        ("battle_sheet_ability", "battle_sheet_present"),
+        ("battle_sheet_mega_ability", "battle_sheet_mega_present"),
+        ("decision_ability", "decision_known"),
+    ],
+    "effects": [("decision_effects", None)],
+    "statuses": [("decision_status", None)],
+    "side_conditions": [("decision_side_conditions", None)],
+    "field_effects": [("decision_field_effects", None)],
+    "terrains": [("decision_terrain", None)],
+    "weathers": [("decision_weather", None)],
+}
+
+
+def _train_rows(shard: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    battle_train = np.asarray(shard["battle_split"]) == 0
+    decision_train = battle_train[np.asarray(shard["decision_battle"])]
+    return battle_train, decision_train
+
+
+def compute_stats(root: Path):
+    """Computes mean / std over the training split and saves them to <root>/stats/:
+    <array>.mean.npy / <array>.std.npy for STAT_FIELDS, and table_<vocab>.mean.npy / .std.npy
+    for the feature matrices (weighted by how often each ID occurs). Binary (0/1) table
+    columns get mean 0 / std 1 so flags stay 0/1. std is never below 1e-6 (set to 1)."""
+    sums: dict[str, list[np.ndarray]] = {}
+    counts: dict[str, np.ndarray] = {}
+    vocabs = load_dataset_vocabs(root)
+    code_counts = {name: np.zeros(len(vocabs[name]), dtype=np.float64) for name in TABLE_OCCURRENCES}
+
+    for path in shard_paths(root):
+        shard = load_shard(path)
+        rows = dict(zip(("battle", "decision"), _train_rows(shard)))
+        for name, (mask_name, feature_dims) in STAT_FIELDS.items():
+            values = np.asarray(shard[name], dtype=np.float64)[rows[name.split("_")[0]]]
+            lead_shape = values.shape[: values.ndim - feature_dims]
+            if mask_name is None:
+                valid = np.ones(lead_shape, dtype=bool)
+            else:
+                valid = np.asarray(shard[mask_name])[rows[mask_name.split("_")[0]]] != 0
+            flat = values.reshape(-1, *values.shape[values.ndim - feature_dims :])[valid.reshape(-1)]
+            total, total_sq = flat.sum(axis=0), (flat**2).sum(axis=0)
+            if name in sums:
+                sums[name][0] += total
+                sums[name][1] += total_sq
+                counts[name] += len(flat)
+            else:
+                sums[name] = [total, total_sq]
+                counts[name] = np.array(len(flat), dtype=np.float64)
+        for vocab_name, sources in TABLE_OCCURRENCES.items():
+            for code_name, mask_name in sources:
+                codes = np.asarray(shard[code_name])[rows[code_name.split("_")[0]]]
+                if mask_name is not None:
+                    mask = np.asarray(shard[mask_name])[rows[mask_name.split("_")[0]]] != 0
+                    codes = codes.reshape(*mask.shape, -1)[mask].reshape(-1)
+                code_counts[vocab_name] += np.bincount(codes.reshape(-1), minlength=len(vocabs[vocab_name]))
+
+    out = root / "stats"
+    out.mkdir(exist_ok=True)
+    for name, (total, total_sq) in sums.items():
+        n = max(float(counts[name]), 1.0)
+        mean = total / n
+        std = np.sqrt(np.maximum(total_sq / n - mean**2, 0))
+        std = np.where(std < 1e-6, 1.0, std)
+        np.save(out / f"{name}.mean.npy", mean.astype(np.float32))
+        np.save(out / f"{name}.std.npy", std.astype(np.float32))
+
+    matrices = feature_matrices(vocabs)
+    for vocab_name, weights in code_counts.items():
+        weights[0] = 0 if vocab_name != "items" else weights[0]  # code 0 is padding except "no item"
+        matrix = matrices[vocab_name][1].astype(np.float64)
+        w = weights / max(weights.sum(), 1.0)
+        mean = (w[:, None] * matrix).sum(axis=0)
+        std = np.sqrt(np.maximum((w[:, None] * matrix**2).sum(axis=0) - mean**2, 0))
+        binary = np.all((matrix == 0) | (matrix == 1), axis=0)
+        mean = np.where(binary, 0.0, mean)
+        std = np.where(binary | (std < 1e-6), 1.0, std)
+        np.save(out / f"table_{vocab_name}.mean.npy", mean.astype(np.float32))
+        np.save(out / f"table_{vocab_name}.std.npy", std.astype(np.float32))
+
+
+def load_stats(root: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """{name: (mean, std)}; normalize with (value - mean) / std."""
+    stats = {}
+    for path in sorted((root / "stats").glob("*.mean.npy")):
+        name = path.name[: -len(".mean.npy")]
+        stats[name] = (np.load(path), np.load(path.with_name(f"{name}.std.npy")))
+    return stats
