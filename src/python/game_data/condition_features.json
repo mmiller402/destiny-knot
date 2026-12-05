@@ -1,0 +1,120 @@
+{
+ "aurora_veil": {
+  "base_duration_turns": 5,
+  "is_side_condition": 1,
+  "physical_damage_taken_mult": 0.667,
+  "special_damage_taken_mult": 0.667
+ },
+ "electric_terrain": {
+  "attack_mult_electric": 1.3,
+  "base_duration_turns": 5,
+  "blocks_status_for_grounded": 1,
+  "is_terrain": 1
+ },
+ "grassy_terrain": {
+  "attack_mult_grass": 1.3,
+  "base_duration_turns": 5,
+  "grounded_heal_per_turn_fraction": 0.0625,
+  "is_terrain": 1
+ },
+ "gravity": {
+  "accuracy_mult": 1.6699,
+  "base_duration_turns": 5,
+  "grounds_all": 1,
+  "is_field_effect": 1
+ },
+ "light_screen": {
+  "base_duration_turns": 5,
+  "is_side_condition": 1,
+  "special_damage_taken_mult": 0.667
+ },
+ "magic_room": {
+  "base_duration_turns": 5,
+  "disables_items": 1,
+  "is_field_effect": 1
+ },
+ "misty_terrain": {
+  "attack_mult_dragon": 0.5,
+  "base_duration_turns": 5,
+  "blocks_status_for_grounded": 1,
+  "is_terrain": 1
+ },
+ "psychic_terrain": {
+  "attack_mult_psychic": 1.3,
+  "base_duration_turns": 5,
+  "blocks_priority_for_grounded": 1,
+  "is_terrain": 1
+ },
+ "raindance": {
+  "attack_mult_fire": 0.5,
+  "attack_mult_water": 1.5,
+  "base_duration_turns": 5,
+  "is_weather": 1
+ },
+ "reflect": {
+  "base_duration_turns": 5,
+  "is_side_condition": 1,
+  "physical_damage_taken_mult": 0.667
+ },
+ "safeguard": {
+  "base_duration_turns": 5,
+  "blocks_status": 1,
+  "is_side_condition": 1
+ },
+ "sandstorm": {
+  "base_duration_turns": 5,
+  "defense_mult_for_type_rock_spd": 1.5,
+  "end_of_turn_damage_fraction": 0.0625,
+  "end_of_turn_damage_immune_ground": 1,
+  "end_of_turn_damage_immune_rock": 1,
+  "end_of_turn_damage_immune_steel": 1,
+  "is_weather": 1
+ },
+ "snowscape": {
+  "base_duration_turns": 5,
+  "defense_mult_for_type_ice_def": 1.5,
+  "is_weather": 1
+ },
+ "spikes": {
+  "hazard_damage_fraction": 0.125,
+  "hazard_layers_max": 3,
+  "is_side_condition": 1
+ },
+ "stealth_rock": {
+  "hazard_damage_fraction": 0.125,
+  "hazard_layers_max": 1,
+  "hazard_uses_rock_effectiveness": 1,
+  "is_side_condition": 1
+ },
+ "sticky_web": {
+  "hazard_layers_max": 1,
+  "hazard_speed_drop": 1,
+  "is_side_condition": 1
+ },
+ "sunnyday": {
+  "attack_mult_fire": 1.5,
+  "attack_mult_water": 0.5,
+  "base_duration_turns": 5,
+  "is_weather": 1
+ },
+ "tailwind": {
+  "base_duration_turns": 4,
+  "is_side_condition": 1,
+  "speed_mult": 2
+ },
+ "toxic_spikes": {
+  "hazard_inflicts_poison": 1,
+  "hazard_layers_max": 2,
+  "is_side_condition": 1
+ },
+ "trick_room": {
+  "base_duration_turns": 5,
+  "is_field_effect": 1,
+  "reverses_speed_order": 1
+ },
+ "wonder_room": {
+  "base_duration_turns": 5,
+  "is_field_effect": 1,
+  "swaps_def_and_spd": 1
+ }
+}

@@ -1,0 +1,234 @@
+{
+ "after_you": {},
+ "aqua_ring": {
+  "hp_change_per_turn": 0.0625
+ },
+ "attract": {
+  "chance_to_not_act": 0.5
+ },
+ "beak_blast": {},
+ "brn": {
+  "hp_change_per_turn": -0.0625,
+  "is_major_status": 1,
+  "stat_mult_atk": 0.5
+ },
+ "charge": {},
+ "confusion": {
+  "chance_to_not_act": 0.33,
+  "max_duration_turns": 5
+ },
+ "cud_chew": {},
+ "curse": {
+  "hp_change_per_turn": -0.25
+ },
+ "destiny_bond": {},
+ "disable": {
+  "disables_a_move": 1,
+  "max_duration_turns": 5
+ },
+ "disguise": {},
+ "dragon_cheer": {
+  "crit_stage_bonus": 1
+ },
+ "eerie_spell": {},
+ "electrify": {},
+ "encore": {
+  "locks_move": 1,
+  "max_duration_turns": 3
+ },
+ "endure": {},
+ "fallen1": {
+  "damage_dealt_mult": 1.1001
+ },
+ "fallen2": {
+  "damage_dealt_mult": 1.2
+ },
+ "fallen3": {
+  "damage_dealt_mult": 1.3
+ },
+ "feint": {},
+ "fickle_beam": {},
+ "fire_spin": {
+  "blocks_switching": 1,
+  "hp_change_per_turn": -0.125,
+  "max_duration_turns": 5
+ },
+ "flash_fire": {},
+ "fnt": {
+  "is_major_status": 1
+ },
+ "focus_band": {},
+ "focus_energy": {
+  "crit_stage_bonus": 2
+ },
+ "focus_punch": {},
+ "follow_me": {
+  "redirects_moves": 1
+ },
+ "frz": {
+  "chance_to_not_act": 0.75,
+  "is_major_status": 1,
+  "max_duration_turns": 2
+ },
+ "future_sight": {},
+ "guard_split": {},
+ "heal_block": {
+  "blocks_move_flag_heal": 1,
+  "max_duration_turns": 5
+ },
+ "healer": {},
+ "helping_hand": {
+  "damage_dealt_mult": 1.5
+ },
+ "hydration": {},
+ "immunity": {},
+ "imprison": {},
+ "infestation": {
+  "blocks_switching": 1,
+  "hp_change_per_turn": -0.125,
+  "max_duration_turns": 5
+ },
+ "instruct": {},
+ "leech_seed": {
+  "hp_change_per_turn": -0.125
+ },
+ "lightning_rod": {},
+ "magnet_rise": {},
+ "mega_sol": {},
+ "minimize": {
+  "takes_extra_damage": 1
+ },
+ "misty_terrain": {},
+ "par": {
+  "chance_to_not_act": 0.125,
+  "is_major_status": 1,
+  "stat_mult_spe": 0.5
+ },
+ "perish1": {
+  "faints_when_counter_ends": 1,
+  "perish_counter": 1
+ },
+ "perish2": {
+  "faints_when_counter_ends": 1,
+  "perish_counter": 2
+ },
+ "perish3": {
+  "faints_when_counter_ends": 1,
+  "perish_counter": 3
+ },
+ "phantom_force": {},
+ "poltergeist": {},
+ "power_split": {},
+ "power_trick": {},
+ "protect": {
+  "protects": 1
+ },
+ "psn": {
+  "hp_change_per_turn": -0.125,
+  "is_major_status": 1
+ },
+ "psychic_terrain": {},
+ "quash": {},
+ "quick_claw": {},
+ "quick_draw": {},
+ "quick_guard": {},
+ "rage_powder": {
+  "redirects_moves": 1
+ },
+ "ripen": {},
+ "roost": {
+  "type_changed": 1
+ },
+ "safeguard": {},
+ "salt_cure": {
+  "hp_change_per_turn": -0.125
+ },
+ "sand_tomb": {
+  "blocks_switching": 1,
+  "hp_change_per_turn": -0.125,
+  "max_duration_turns": 5
+ },
+ "screen_cleaner": {},
+ "shed_skin": {},
+ "skill_swap": {
+  "copies_or_changes_ability": 1
+ },
+ "slp": {
+  "chance_to_not_act": 1,
+  "is_major_status": 1,
+  "max_duration_turns": 2
+ },
+ "smack_down": {
+  "grounded": 1
+ },
+ "snap_trap": {
+  "blocks_switching": 1,
+  "hp_change_per_turn": -0.125,
+  "max_duration_turns": 5
+ },
+ "speed_swap": {},
+ "sticky_web": {},
+ "stockpile1": {
+  "stockpile_level": 1
+ },
+ "stockpile2": {
+  "stockpile_level": 2
+ },
+ "stockpile3": {
+  "stockpile_level": 3
+ },
+ "struggle": {},
+ "substitute": {
+  "substitute": 1
+ },
+ "supreme_overlord": {},
+ "synchronize": {},
+ "syrup_bomb": {
+  "max_duration_turns": 4
+ },
+ "taunt": {
+  "blocks_status_moves": 1,
+  "max_duration_turns": 3
+ },
+ "telepathy": {},
+ "throat_chop": {
+  "blocks_move_flag_sound": 1,
+  "max_duration_turns": 2
+ },
+ "torment": {},
+ "tox": {
+  "hp_change_per_turn": -0.0625,
+  "is_major_status": 1
+ },
+ "toxic_debris": {},
+ "trapped": {
+  "blocks_switching": 1
+ },
+ "typeadd": {
+  "type_changed": 1
+ },
+ "typechange": {
+  "type_changed": 1
+ },
+ "uproar": {
+  "locks_move": 1,
+  "max_duration_turns": 3
+ },
+ "water_bubble": {},
+ "whirlpool": {
+  "blocks_switching": 1,
+  "hp_change_per_turn": -0.125,
+  "max_duration_turns": 5
+ },
+ "wide_guard": {},
+ "wrap": {
+  "blocks_switching": 1,
+  "hp_change_per_turn": -0.125,
+  "max_duration_turns": 5
+ },
+ "yawn": {
+  "max_duration_turns": 2,
+  "will_fall_asleep": 1
+ },
+ "zero_to_hero": {}
+}

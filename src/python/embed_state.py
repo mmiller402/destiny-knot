@@ -1,424 +1,507 @@
-import asyncio
-import io
+"""
+Player-POV state embedding for Destiny Knot.
+
+Turns poke-env battle objects into JSON-friendly dicts that contain only what
+the point-of-view (POV) player could know at a decision point. All numbers are
+stored raw (natural units); scaling happens at training time.
+
+Layout (see logs_to_data.py for the full record):
+- team sheets: static open-team-sheet info for all 12 Pokemon, stored once per battle
+- states: dynamic battle info at each decision, referencing team-sheet slots (1-6)
+- actions: per active slot, a structured action plus an index into a 47-option space
+"""
+
 import json
-import zipfile
-from dataclasses import dataclass
+from functools import lru_cache
+from math import floor
 from pathlib import Path
-from typing import Any, Awaitable
+from typing import Any
 
-import numpy as np
-import numpy.typing as npt
-import torch
-from poke_env.battle import (
-    AbstractBattle,
-    DoubleBattle,
-    Effect,
-    Field,
-    Move,
-    MoveCategory,
-    Pokemon,
-    PokemonGender,
-    PokemonType,
-    SideCondition,
-    STACKABLE_CONDITIONS,
-    Status,
-    Target,
-    Weather,
-)
-from poke_env.data import to_id_str
-from poke_env.environment import DoublesEnv
-from poke_env.player import BattleOrder, DefaultBattleOrder, Player
+from poke_env.battle import DoubleBattle, Effect, Field, Move, MoveCategory, Pokemon, PokemonType
+from poke_env.data import GenData, to_id_str
 
-# from stable_baselines3 import PPO
-# from stable_baselines3.common.policies import BasePolicy
+GEN = 9
+GEN_DATA = GenData.from_gen(GEN)
+POKEDEX: dict[str, dict] = GEN_DATA.pokedex
+NATURES: dict[str, dict] = GEN_DATA.natures
+STATS = ["hp", "atk", "def", "spa", "spd", "spe"]
 
-# from vgc_bench.src.policy import MaskedActorCriticPolicy
-# from vgc_bench.src.teams import RandomTeamBuilder
-# from vgc_bench.src.utils import (
-#     abilities,
-#     get_reg_from_format,
-#     items,
-#     move_obs_len,
-#     moves,
-#     pokemon_obs_len,
-# )
+# Pokemon Champions: Stat Points replace EVs/IVs. Max 32 SP per stat, IVs fixed at max.
+# At level 50: HP = base + 75 + SP, other stats = floor((base + 20 + SP) * nature)
+MAX_SP_PER_STAT = 32
 
-# Index lookups
-WEATHER_TO_INDEX = {w: i for i, w in enumerate(Weather)}
-TERRAINS = [f for f in Field if f.is_terrain]
-TERRAIN_TO_INDEX = {t: i for i, t in enumerate(TERRAINS)}
-OTHER_FIELDS = [f for f in Field if f not in TERRAINS]
+# Action space per active slot (poke-env doubles layout without Z-Move/Dynamax/Tera):
+#   0 = pass, 1-6 = switch to team-sheet slot, 7-26 = move 1-4 x target -2..2,
+#   27-46 = same moves with Mega Evolution
+ACTION_SPACE_SIZE = 47
+MEGA_OFFSET = 20
 
-CONDITION_WO_DURATION = [
-    SideCondition.SPIKES,
-    SideCondition.TOXIC_SPIKES,
-    SideCondition.STEALTH_ROCK,
-    SideCondition.STICKY_WEB,
-]
+# Effects that stop a Pokemon from switching out (unless it is a Ghost type or holds Shed Shell)
+TRAPPING_EFFECTS = {
+    Effect.TRAPPED,
+    Effect.PARTIALLY_TRAPPED,
+    Effect.BIND,
+    Effect.WRAP,
+    Effect.CLAMP,
+    Effect.FIRE_SPIN,
+    Effect.WHIRLPOOL,
+    Effect.SAND_TOMB,
+    Effect.INFESTATION,
+    Effect.MAGMA_STORM,
+    Effect.SNAP_TRAP,
+    Effect.THUNDER_CAGE,
+    Effect.INGRAIN,
+    Effect.NO_RETREAT,
+    Effect.OCTOLOCK,
+}
+CHOICE_ITEMS = {"choiceband", "choicescarf", "choicespecs"}
+NO_CONSECUTIVE_USE_MOVES = {"gigatonhammer", "bloodmoon"}
 
-# Game data
-data_path = Path(__file__).resolve().parents[2] / "data"
-with open(data_path / "game_data" / "abilities.json", "r") as f:
-    abilities: list[str] = json.load(f)
-with open(data_path / "game_data" / "items.json", "r") as f:
-    items: list[str] = json.load(f)
-with open(data_path / "game_data" / "moves.json", "r") as f:
-    moves: list[str] = json.load(f)
+# Pokemon Champions move changes from Showdown's Champions mod (built by build_champions_data.py)
+GAME_DATA_PATH = Path(__file__).resolve().parent / "game_data"
+with open(GAME_DATA_PATH / "champions_move_overrides.json", encoding="utf-8") as _f:
+    CHAMPIONS_MOVE_OVERRIDES: dict[str, dict] = json.load(_f)
+MAX_BASE_PP = 20
+
+# Move table fields that only describe other game modes or are just names
+_MOVE_FIELDS_TO_DROP = {"name", "num", "contestType", "zMove", "maxMove", "isZ", "isMax", "isNonstandard"}
 
 
-def embed_battle(
-    battle: AbstractBattle, static_mons: list[Pokemon], opp_static_mons: list[Pokemon]
-) -> dict:
-    assert isinstance(battle, DoubleBattle)
-
-    if battle.teampreview:
-        return embed_teampreview(battle, static_mons, opp_static_mons)
-    return embed_global(battle, static_mons, opp_static_mons)
-
-    glob = PolicyPlayer.embed_global(battle)
-    side = PolicyPlayer.embed_side(battle, fake_rating)
-    opp_fake_rating = None if fake_rating is None else 0
-    opp_side = PolicyPlayer.embed_side(battle, opp_fake_rating, opp=True)
-    a1, a2 = battle.active_pokemon
-    o1, o2 = battle.opponent_active_pokemon
-    pokemons = [
-        embed_pokemon(
-            p,
-            i,
-            from_opponent=False,
-            active_a=a1 is not None and p.name == a1.name,
-            active_b=a2 is not None and p.name == a2.name,
-        )
-        for i, p in enumerate(battle.team.values())
-    ]
-    pokemons += [np.zeros(pokemon_obs_len, dtype=np.float32)] * (6 - len(pokemons))
-    opp_pokemons = [
-        PolicyPlayer.embed_pokemon(
-            p,
-            i,
-            from_opponent=True,
-            active_a=o1 is not None and p.name == o1.name,
-            active_b=o2 is not None and p.name == o2.name,
-        )
-        for i, p in enumerate(battle.opponent_team.values())
-    ]
-    opp_pokemons += [np.zeros(pokemon_obs_len, dtype=np.float32)] * (6 - len(opp_pokemons))
-    return np.concatenate(
-        [np.concatenate([glob, side, p]) for p in pokemons]
-        + [np.concatenate([glob, opp_side, p]) for p in opp_pokemons],
-        dtype=np.float32,
-    )
+def _build_mega_stones() -> dict[str, list[str]]:
+    """Maps mega stone item id -> the mega species ids it unlocks, from the pokedex's
+    requiredItem field (Meowsticite unlocks both Meowstic-M-Mega and Meowstic-F-Mega)."""
+    stones: dict[str, list[str]] = {}
+    for species_id, entry in POKEDEX.items():
+        forme = entry.get("forme") or ""
+        if "Mega" in forme and entry.get("requiredItem"):
+            stones.setdefault(to_id_str(entry["requiredItem"]), []).append(species_id)
+    return stones
 
 
-def embed_global(
-    battle: DoubleBattle, static_mons: list[Pokemon], opp_static_mons: list[Pokemon]
-) -> dict:
-
-    # Weather
-    weather = {
-        f"{w.name.lower()}_turns_active": (min(battle.turn - battle.weather[w], 8))
-        for w in battle.weather
-    }
-
-    # Terrain
-    field = {
-        f"{f.name.lower()}_turns_active": (min(battle.turn - battle.fields[f], 8))
-        for f in battle.fields
-    }
-
-    # Get legal actions for pokemon
-    mask_1 = DoublesEnv.get_action_mask_individual(battle, 0)
-    mask_2 = DoublesEnv.get_action_mask_individual(battle, 1)
-    action_space = {
-        "total": DoublesEnv.get_action_space_size(battle.gen),
-        "pokemon_1": mask_1,
-        "pokemon_2": mask_2,
-    }
-
-    # Combine data
-    global_data = {
-        "teampreview": False,
-        "weather": weather,
-        "field": field,
-        "force_switch": battle.force_switch,
-        "available_moves": {
-            "mon_1": [move.id for move in battle.available_moves[0]],
-            "mon_2": [move.id for move in battle.available_moves[1]],
-        },
-        "action_space": action_space,
-        "side_1": embed_side(battle, static_mons),
-        "side_2": embed_side(battle, opp_static_mons, True),
-    }
-
-    return global_data
+MEGA_STONES = _build_mega_stones()
+MEGA_SPECIES = {species for megas in MEGA_STONES.values() for species in megas}
 
 
-def embed_side(battle: DoubleBattle, static_mons: list[Pokemon], opp: bool = False) -> dict:
+# ---------------------------------------------------------------------------
+# Static data (team sheets)
+# ---------------------------------------------------------------------------
 
-    # Conditions
-    c = battle.side_conditions if not opp else battle.opponent_side_conditions
-    conditions = {
-        f"{cnd.name.lower()}_turns_active": (min(battle.turn - c[cnd], 8)) if cnd in c else 0
-        for cnd in SideCondition
-        if cnd not in STACKABLE_CONDITIONS and cnd is not SideCondition.UNKNOWN
-    }
-    conditions |= {
-        f"{cnd.name.lower()}_stacks": c[cnd] if cnd in c else 0 for cnd in STACKABLE_CONDITIONS
-    }
 
-    # Pokemon
-    # Array of (dynamic, static), plus whether it is active (mons[0] = active, mons[1] = bench)
-    mons: list[list[tuple[Pokemon | None, Pokemon]]] = [
-        [],
-        [],
-    ]
-    for static_mon in static_mons:
-        active_equivalent = (
-            equivalent_mon(static_mon, battle.team.values())
-            if not opp
-            else equivalent_mon(static_mon, battle.opponent_team.values())
-        )
-        if not active_equivalent or not active_equivalent.active:
-            mons[1].append((active_equivalent, static_mon))
+def _strip_callbacks(value: Any) -> Any:
+    """Removes code-only entries from Showdown data. poke-env stores callbacks as
+    'onHit': 'onHit' or 'basePowerCallback': 'basePowerCallback', and event hooks
+    carry engine ordering numbers like 'onSideResidualOrder'; none of it is move data."""
+    if isinstance(value, dict):
+        return {
+            k: _strip_callbacks(v)
+            for k, v in value.items()
+            if not (isinstance(v, str) and v == k)
+            and not k.endswith("Callback")
+            and not (k.startswith("on") and k[2:3].isupper())
+        }
+    if isinstance(value, list):
+        return [_strip_callbacks(v) for v in value]
+    return value
+
+
+def _merge_override(base: dict, override: dict) -> dict:
+    """Applies a Showdown mod override: {"__remove__": true} deletes a field, a dict with
+    "inherit" merges into the base dict, anything else replaces the base value."""
+    result = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and value.get("__remove__"):
+            result.pop(key, None)
+        elif isinstance(value, dict) and value.get("inherit") and isinstance(base.get(key), dict):
+            result[key] = _merge_override(base[key], {k: v for k, v in value.items() if k != "inherit"})
         else:
-            mons[0].append((active_equivalent, static_mon))
+            result[key] = value
+    return result
 
-    pokemon_data = [
-        [embed_pokemon(*p) for p in mons[0]],
-        [embed_pokemon(*p) for p in mons[1]],
-    ]
 
-    # Combine data
-    side_data = {
-        "used_mega": (battle.used_mega_evolve if not opp else battle.opponent_used_mega_evolve),
-        "conditions": conditions,
-        "active": pokemon_data[0],
-        "bench": pokemon_data[1],
+@lru_cache(maxsize=None)
+def champions_move_entry(move_id: str) -> dict:
+    """poke-env's Gen 9 move entry with Showdown's Champions mod changes applied
+    (base PP is capped at 20 by the mod's init script)."""
+    entry = _merge_override(Move(move_id, gen=GEN).entry, CHAMPIONS_MOVE_OVERRIDES.get(move_id, {}))
+    entry["pp"] = min(entry["pp"], MAX_BASE_PP)
+    return entry
+
+
+def champions_max_pp(entry: dict) -> int:
+    """Champions mod calculatePP: (pp / 5 + 1) * 4, unless the move can't get PP boosts."""
+    return entry["pp"] if entry.get("noPPBoosts") else int((entry["pp"] / 5 + 1) * 4)
+
+
+def current_pp(move: Move) -> int:
+    """Remaining PP under Champions rules. poke-env counts PP from its own max (pp * 8/5);
+    the PP used so far is the same either way."""
+    used = move.max_pp - move.current_pp
+    return max(champions_max_pp(champions_move_entry(move.id)) - used, 0)
+
+
+def move_static(move_id: str) -> dict:
+    """All data fields of a move from Showdown's move table with Champions changes applied
+    (callbacks and other-mode fields removed), plus two numeric flags for behaviour that only
+    exists as code: power_varies (power computed in battle) and type_varies (type computed in battle)."""
+    entry = champions_move_entry(move_id)
+    data = {k: v for k, v in entry.items() if k not in _MOVE_FIELDS_TO_DROP}
+    data = _strip_callbacks(data)
+    return {
+        "id": move_id,
+        **data,
+        "max_pp": champions_max_pp(entry),
+        "power_varies": int(any(k in entry for k in ("basePowerCallback", "onBasePower"))),
+        "type_varies": int("onModifyType" in entry),
     }
 
-    return side_data
+
+def nature_multipliers(nature: str | None) -> dict[str, float]:
+    entry = NATURES.get(to_id_str(nature) if nature else "serious", NATURES["serious"])
+    return {stat: entry[stat] for stat in STATS[1:]}
 
 
-def embed_pokemon(pokemon: Pokemon, static_mon: Pokemon) -> dict:
-    """Embed a Pokemon's stats, moves, status, and effects."""
-
-    static = embed_pokemon_static(static_mon)
-    dynamic = embed_pokemon_dynamic(pokemon, static_mon)
-
-    pokemon_data = {
-        "static": static,
-        "dynamic": dynamic,
-    }
-
-    return pokemon_data
-
-    assert from_opponent or not pokemon.revealed or pokemon.selected_in_teampreview
-    # (mostly) stable fields
-    ability_id = abilities.index("null" if pokemon.ability is None else pokemon.ability)
-    item_id = items.index("null" if pokemon.item is None else pokemon.item)
-    move_list = list(pokemon.moves.values())[-4:]
-    move_ids = [moves.index(move.id) for move in move_list]
-    move_ids += [0] * (4 - len(move_ids))
-    move_embeds = [PolicyPlayer.embed_move(move) for move in move_list]
-    move_embeds += [np.zeros(move_obs_len, dtype=np.float32)] * (4 - len(move_embeds))
-    move_embeds = np.concatenate(move_embeds)
-    types = [float(t in pokemon.base_types) for t in PokemonType]
-    tera_type = [float(t == pokemon.tera_type) for t in PokemonType]
-    base_stats = [s / 255 for s in pokemon.base_stats.values()]
-    if from_opponent:
-        stats = [-1] * 6
-    else:
-        stats = [s / 255 for s in pokemon.stats.values() if s is not None]
-        assert len(stats) == 6
-    gender = [float(g == pokemon.gender) for g in PokemonGender]
-    weight = pokemon.weight / 1000
-    # volatile fields
-    hp_frac = pokemon.current_hp_fraction
-    revealed = float(pokemon.revealed)
-    in_draft = float(pokemon.selected_in_teampreview)
-    status = [float(s == pokemon.status) for s in Status]
-    status_counter = pokemon.status_counter / 16
-    boosts = [b / 6 for b in pokemon.boosts.values()]
-    effects = [(min(pokemon.effects[e], 8) / 8 if e in pokemon.effects else 0) for e in Effect]
-    first_turn = float(pokemon.first_turn)
-    protect_counter = pokemon.protect_counter / 5
-    must_recharge = float(pokemon.must_recharge)
-    preparing = float(pokemon.preparing)
-    gimmicks = [float(s) for s in [pokemon.is_dynamaxed, pokemon.is_terastallized]]
-    pos_onehot = [float(pos == i) for i in range(6)]
-    return np.array(
-        [
-            ability_id,
-            item_id,
-            *move_ids,
-            *move_embeds,
-            *types,
-            *tera_type,
-            *base_stats,
-            *stats,
-            *gender,
-            weight,
-            hp_frac,
-            revealed,
-            in_draft,
-            *status,
-            status_counter,
-            *boosts,
-            *effects,
-            first_turn,
-            protect_counter,
-            must_recharge,
-            preparing,
-            *gimmicks,
-            float(active_a),
-            float(active_b),
-            *pos_onehot,
-            float(from_opponent),
-        ],
-        dtype=np.float32,
-    )
+def _apply_nature(value: int, multiplier: float) -> int:
+    # Integer math so 1.1 / 0.9 never produce floating point rounding errors
+    if multiplier > 1:
+        return floor(value * 11 / 10)
+    if multiplier < 1:
+        return floor(value * 9 / 10)
+    return value
 
 
-def embed_move(move: Move) -> npt.NDArray[np.float32]:
-    """Embed a move's power, accuracy, type, and special properties."""
-    power = move.base_power / 250
-    acc = move.accuracy / 100
-    category = [float(c == move.category) for c in MoveCategory]
-    target = [float(t == move.target) for t in Target]
-    priority = (move.priority + 7) / 12
-    crit_ratio = move.crit_ratio
-    drain = move.drain
-    force_switch = float(move.force_switch)
-    recoil = move.recoil
-    self_destruct = float(move.self_destruct is not None)
-    self_switch = float(move.self_switch is not False)
-    pp = move.max_pp / 64
-    pp_frac = move.current_pp / move.max_pp
-    is_last_used = float(move.is_last_used)
-    move_type = [float(t == move.type) for t in PokemonType]
-    return np.array(
-        [
-            power,
-            acc,
-            *category,
-            *target,
-            priority,
-            crit_ratio,
-            drain,
-            force_switch,
-            recoil,
-            self_destruct,
-            self_switch,
-            pp,
-            pp_frac,
-            is_last_used,
-            *move_type,
+def stat_range(base_stats: dict[str, int], nature: str | None) -> dict[str, list[int]]:
+    """Level-50 [min, max] for each stat: 0 Stat Points to 32 Stat Points in that stat."""
+    multipliers = nature_multipliers(nature)
+    ranges = {"hp": [base_stats["hp"] + 75, base_stats["hp"] + 75 + MAX_SP_PER_STAT]}
+    for stat in STATS[1:]:
+        ranges[stat] = [
+            _apply_nature(base_stats[stat] + 20, multipliers[stat]),
+            _apply_nature(base_stats[stat] + 20 + MAX_SP_PER_STAT, multipliers[stat]),
         ]
-    )
+    return ranges
 
 
-def embed_pokemon_static(static_mon: Pokemon) -> dict:
-
-    moves = [m for m in list(static_mon.moves.values())]
-    moves += ["unknown" for _ in range(4 - len(moves))]
-
-    pokemon_static_data = {
-        "species": static_mon.species,
-        "type_1": static_mon.type_1.name.lower(),
-        "type_2": static_mon.type_2.name.lower() if static_mon.type_2 else "none",
-        "gender": static_mon.gender.name.lower(),
-        **{f"move_{i}": m.id for i, m in enumerate(moves)},
+def species_data(species_id: str, nature: str | None) -> dict:
+    """Species identifier plus its stats, types and weight."""
+    entry = POKEDEX[to_id_str(species_id)]
+    base_stats = {stat: entry["baseStats"][stat] for stat in STATS}
+    return {
+        "species": to_id_str(species_id),
+        "types": [t.lower() for t in entry["types"]],
+        "base_stats": base_stats,
+        "stat_range": stat_range(base_stats, nature),
+        "weight_kg": entry.get("weightkg"),
     }
 
-    return pokemon_static_data
 
-
-def embed_pokemon_dynamic(pokemon: Pokemon | None, static_mon: Pokemon) -> dict:
-
-    pokemon_dynamic_data = {}
-
-    if not pokemon:
-        ability = "unknown" if static_mon.base_ability is None else static_mon.ability
-        item = static_mon.item
-        effects = {
-            e.name.lower(): static_mon.effects[e] if e in static_mon.effects else 0 for e in Effect
-        }
-        moves = {
-            f"move_{i}": embed_move_dynamic(m)
-            for i, m in enumerate(list(static_mon.moves.values()))
-        }
-        pokemon_dynamic_data = {
-            "base_stats": static_mon.base_stats,
-            "ability": ability,
-            "item": item,
-            "active": False,
-            "hp_fraction": 1.0,
-            "first_turn": False,
-            "protect_counter": 0,
-            "must_recharge": False,
-            "preparing": False,
-            "effects": effects,
-            "status": "none",
-            "boosts": static_mon.boosts,
-            **moves,
-        }
-        return pokemon_dynamic_data
-
-    ability = ""
-    if pokemon.ability is None:
-        ability = "unknown" if static_mon.base_ability is None else "none"
-    else:
-        ability = pokemon.ability
-    item = (
-        static_mon.item
-        if pokemon.item == "unknown_item"
-        else (pokemon.item if pokemon.item else "none")
-    )
-    effects = {e.name.lower(): pokemon.effects[e] if e in pokemon.effects else 0 for e in Effect}
-    moves = {f"move_{i}": embed_move_dynamic(m) for i, m in enumerate(list(pokemon.moves.values()))}
-    pokemon_dynamic_data = {
-        "base_stats": pokemon.base_stats,
-        "ability": ability,
-        "item": item,
-        "active": pokemon.active,
-        "hp_fraction": pokemon.current_hp_fraction,
-        "first_turn": pokemon.first_turn,
-        "protect_counter": pokemon.protect_counter,
-        "must_recharge": pokemon.must_recharge,
-        "preparing": pokemon.preparing,
-        "effects": effects,
-        "status": pokemon.status.name if pokemon.status else "none",
-        "boosts": pokemon.boosts,
-        **moves,
-    }
-    return pokemon_dynamic_data
-
-
-def embed_move_dynamic(move: Move) -> dict:
-
-    move_dynamic_data = {
-        "pp_fraction": move.current_pp / move.max_pp,
-        "is_last_used": move.is_last_used,
-    }
-
-    return move_dynamic_data
-
-
-def embed_teampreview(battle: DoubleBattle, static_mons: list[Pokemon], opp_static_mons) -> dict:
-
-    mons = [embed_pokemon(None, mon) for mon in static_mons]
-    opp_mons = [embed_pokemon(None, mon) for mon in opp_static_mons]
-    return {"teampreview": True, "pokemon": mons, "opp_pokemon": opp_mons}
-
-
-def equivalent_mon(mon: Pokemon | None, arr: list[Pokemon]) -> Pokemon | None:
-    """Returns arr's equivalent of mon, by species, finding both base form/mega
-    Args:
-        mon (Pokemon): The pokemon you want to find the equivalent of
-        arr (list[Pokemon]): The array of pokemon you are searching
-    Returns:
-        Pokemon | None: The pokemon you are looking for, or None if it doesn't exist
-    """
-    if not mon:
+def mega_form(mon: Pokemon) -> dict | None:
+    """Data for the Mega form this Pokemon's held item unlocks, if any."""
+    candidates = [
+        species
+        for species in MEGA_STONES.get(mon.item or "", [])
+        if to_id_str(POKEDEX[species]["baseSpecies"]) == mon.base_species
+    ]
+    if len(candidates) > 1:
+        # Gendered Mega forms ("M-Mega" / "F-Mega")
+        gender = "F" if mon.gender is not None and mon.gender.name == "FEMALE" else "M"
+        candidates = [s for s in candidates if POKEDEX[s]["forme"].startswith(gender)] or candidates
+    if not candidates:
         return None
-    return next((p for p in arr if p.base_species == mon.base_species), None)
+    mega_species = candidates[0]
+    return {
+        **species_data(mega_species, mon.nature),
+        "ability": to_id_str(POKEDEX[mega_species]["abilities"]["0"]),
+    }
+
+
+def team_sheet_entry(slot: int, mon: Pokemon) -> dict:
+    """Open team sheet info for one Pokemon: species, ability, item, moves, nature."""
+    return {
+        "slot": slot,
+        **species_data(mon.species, mon.nature),
+        "nature": to_id_str(mon.nature) if mon.nature else None,
+        "nature_multipliers": nature_multipliers(mon.nature),
+        "gender": mon.gender.name.lower() if mon.gender else None,
+        "level": mon.level,
+        "ability": mon.ability,
+        "item": mon.item,
+        "mega": mega_form(mon),
+        "moves": [move_static(move_id) for move_id in mon.moves],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dynamic data (battle states)
+# ---------------------------------------------------------------------------
+
+
+class BattleContext:
+    """Per-battle info that is fixed once team sheets are known, plus trackers for
+    things poke-env does not record (last move used, Disable)."""
+
+    def __init__(self, battle: DoubleBattle, own_brought: dict[int, str]):
+        self.own_mons: list[Pokemon] = list(battle.team.values())
+        self.opp_mons: list[Pokemon] = list(battle.opponent_team.values())
+        self.own_sheet = [team_sheet_entry(i, m) for i, m in enumerate(self.own_mons, start=1)]
+        self.opp_sheet = [team_sheet_entry(i, m) for i, m in enumerate(self.opp_mons, start=1)]
+        self.own_brought = own_brought  # slot -> "yes" / "no" / "unknown"
+        self.last_move: dict[int, str] = {}  # id(mon) -> move id last used since switching in
+        self.disabled_move: dict[int, str] = {}  # id(mon) -> disabled move id
+
+    def sheet_moves(self, mon: Pokemon, own: bool) -> list[str]:
+        mons, sheet = (self.own_mons, self.own_sheet) if own else (self.opp_mons, self.opp_sheet)
+        return [m["id"] for m in sheet[mons.index(mon)]["moves"]]
+
+
+def _effects(mon: Pokemon) -> list[dict]:
+    """Active volatile effects. 'count' is poke-env's counter: turns active for
+    turn-counted effects, times applied for action-counted ones, otherwise 0."""
+    return [{"id": effect.name.lower(), "count": count} for effect, count in mon.effects.items()]
+
+
+def pokemon_dynamic(mon: Pokemon, ctx: BattleContext, own: bool) -> dict:
+    """Everything about a Pokemon that can change during battle."""
+    temp_ability = getattr(mon, "temporary_ability", None)
+    moves = []
+    for move_id in ctx.sheet_moves(mon, own):
+        move = mon.moves.get(move_id)
+        moves.append(
+            {
+                "id": move_id,
+                "pp": current_pp(move) if move else None,
+                "max_pp": champions_max_pp(champions_move_entry(move_id)) if move else None,
+                "is_last_used": ctx.last_move.get(id(mon)) == move_id,
+                "is_disabled": ctx.disabled_move.get(id(mon)) == move_id,
+            }
+        )
+    form = species_data(mon.species, mon.nature)
+    form["types"] = [t.name.lower() for t in mon.types if t is not None]
+    sheet = (ctx.own_sheet if own else ctx.opp_sheet)[
+        (ctx.own_mons if own else ctx.opp_mons).index(mon)
+    ]
+    return {
+        "form": form,
+        "is_mega": to_id_str(mon.species) in MEGA_SPECIES,
+        "ability": temp_ability or mon.ability,
+        "item": mon.item or None,
+        "item_lost": bool(sheet["item"]) and not mon.item,
+        "hp_percent": round(mon.current_hp_fraction * 100),
+        "status": mon.status.name.lower() if mon.status else None,
+        "status_counter": mon.status_counter,
+        "boosts": dict(mon.boosts),
+        "effects": _effects(mon),
+        "first_turn": mon.first_turn,
+        "protect_counter": mon.protect_counter,
+        "must_recharge": mon.must_recharge,
+        "preparing": mon.preparing,
+        "last_move": ctx.last_move.get(id(mon)),
+        "moves": moves,
+    }
+
+
+def _position(mon: Pokemon, active: list[Pokemon | None]) -> str | None:
+    if mon.fainted:
+        return "fainted"
+    if active[0] is mon:
+        return "active_a"
+    if active[1] is mon:
+        return "active_b"
+    return None
+
+
+def side_state(battle: DoubleBattle, ctx: BattleContext, own: bool) -> dict:
+    """One side, from the POV player's knowledge.
+
+    Own side: the player knows which 4 they brought (brought = yes / no / unknown
+    when the replay never shows the 4th). Opponent side: only Pokemon revealed in
+    battle are known to be brought; once 4 are revealed the other 2 are known not
+    to be brought.
+    """
+    mons = ctx.own_mons if own else ctx.opp_mons
+    active = battle.active_pokemon if own else battle.opponent_active_pokemon
+    conditions = battle.side_conditions if own else battle.opponent_side_conditions
+
+    if own:
+        brought = ctx.own_brought
+    else:
+        revealed = {i for i, m in enumerate(mons, start=1) if m.revealed}
+        rest = "no" if len(revealed) >= 4 else "unknown"
+        brought = {i: ("yes" if i in revealed else rest) for i in range(1, len(mons) + 1)}
+
+    pokemon = []
+    for slot, mon in enumerate(mons, start=1):
+        knows_state = brought[slot] != "no" if own else brought[slot] == "yes"
+        if brought[slot] == "no":
+            position = "not_brought"
+        elif brought[slot] == "unknown":
+            position = "unknown"
+        else:
+            position = _position(mon, active) or "bench"
+        pokemon.append(
+            {
+                "slot": slot,
+                "brought": brought[slot],
+                "revealed": mon.revealed,
+                "position": position,
+                "dynamic": pokemon_dynamic(mon, ctx, own) if knows_state else None,
+            }
+        )
+
+    side_conditions = []
+    for condition, value in conditions.items():
+        if condition.name in ("SPIKES", "TOXIC_SPIKES"):
+            side_conditions.append({"id": condition.name.lower(), "stacks": value})
+        else:
+            side_conditions.append({"id": condition.name.lower(), "turns_active": battle.turn - value})
+
+    return {
+        "mega_used": battle.used_mega_evolve if own else battle.opponent_used_mega_evolve,
+        "conditions": side_conditions,
+        "pokemon": pokemon,
+    }
+
+
+def field_state(battle: DoubleBattle) -> dict:
+    weather = [{"id": w.name.lower(), "turns_active": battle.turn - t} for w, t in battle.weather.items()]
+    terrain = [
+        {"id": f.name.lower(), "turns_active": battle.turn - t} for f, t in battle.fields.items() if f.is_terrain
+    ]
+    others = [
+        {"id": f.name.lower(), "turns_active": battle.turn - t}
+        for f, t in battle.fields.items()
+        if not f.is_terrain
+    ]
+    return {
+        "weather": weather[0] if weather else None,
+        "terrain": terrain[0] if terrain else None,
+        "field_effects": others,
+    }
+
+
+def embed_state(battle: DoubleBattle, ctx: BattleContext, decision_type: str) -> dict:
+    """Full POV state at a decision point (before that decision is made)."""
+    return {
+        "turn": battle.turn,
+        "decision_type": decision_type,
+        "field": field_state(battle),
+        "self": side_state(battle, ctx, own=True),
+        "opponent": side_state(battle, ctx, own=False),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Actions and legal-action masks
+# ---------------------------------------------------------------------------
+
+
+def move_action_index(move_slot: int, target: int, mega: bool) -> int:
+    return 7 + 5 * move_slot + (target + 2) + (MEGA_OFFSET if mega else 0)
+
+
+def can_mega_evolve(battle: DoubleBattle, mon: Pokemon) -> bool:
+    if battle.used_mega_evolve or to_id_str(mon.species) in MEGA_SPECIES:
+        return False
+    return mega_form(mon) is not None
+
+
+def is_trapped(battle: DoubleBattle, mon: Pokemon) -> bool:
+    if PokemonType.GHOST in mon.types or mon.item == "shedshell":
+        return False
+    if any(effect in TRAPPING_EFFECTS for effect in mon.effects):
+        return True
+    if Field.FAIRY_LOCK in battle.fields:
+        return True
+    grounded = (
+        PokemonType.FLYING not in mon.types and mon.ability != "levitate" and mon.item != "airballoon"
+    )
+    for foe in battle.opponent_active_pokemon:
+        if foe is None:
+            continue
+        if foe.ability == "shadowtag" and mon.ability != "shadowtag":
+            return True
+        if foe.ability == "arenatrap" and grounded:
+            return True
+        if foe.ability == "magnetpull" and PokemonType.STEEL in mon.types:
+            return True
+    return False
+
+
+def usable_move_ids(battle: DoubleBattle, mon: Pokemon, ctx: BattleContext) -> set[str]:
+    """Moves Showdown would let this Pokemon select, rebuilt from the known state."""
+    last = ctx.last_move.get(id(mon))
+    usable = set()
+    imprisoned = set()
+    for foe in battle.opponent_active_pokemon:
+        if foe is not None and Effect.IMPRISON in foe.effects:
+            imprisoned |= set(ctx.sheet_moves(foe, own=False))
+    for move_id in ctx.sheet_moves(mon, own=True):
+        move = mon.moves.get(move_id)
+        if move is None or current_pp(move) <= 0:
+            continue
+        if ctx.disabled_move.get(id(mon)) == move_id:
+            continue
+        if Effect.ENCORE in mon.effects and last is not None and move_id != last:
+            continue
+        if mon.item in CHOICE_ITEMS and last is not None and move_id != last:
+            continue
+        if Effect.TORMENT in mon.effects and move_id == last:
+            continue
+        if move_id in NO_CONSECUTIVE_USE_MOVES and move_id == last:
+            continue
+        is_status = move.category == MoveCategory.STATUS
+        if is_status and (Effect.TAUNT in mon.effects or mon.item == "assaultvest"):
+            continue
+        if Effect.THROAT_CHOP in mon.effects and "sound" in move.flags:
+            continue
+        if Effect.HEAL_BLOCK in mon.effects and "heal" in move.flags:
+            continue
+        if Field.GRAVITY in battle.fields and "gravity" in move.flags:
+            continue
+        if move_id in imprisoned:
+            continue
+        usable.add(move_id)
+    return usable
+
+
+def switch_mask_entries(battle: DoubleBattle, ctx: BattleContext) -> list[int]:
+    """Team-sheet slots the player can switch to (brought, alive, on the bench)."""
+    slots = []
+    for slot, mon in enumerate(ctx.own_mons, start=1):
+        if ctx.own_brought.get(slot) == "yes" and not mon.fainted and not mon.active:
+            slots.append(slot)
+    return slots
+
+
+def legal_mask_turn(battle: DoubleBattle, pos: int, ctx: BattleContext) -> list[int]:
+    """Rebuilt 47-option legal mask for one active slot at a start-of-turn decision."""
+    mask = [0] * ACTION_SPACE_SIZE
+    mon = battle.active_pokemon[pos]
+    if mon is None:
+        mask[0] = 1
+        return mask
+    mega = can_mega_evolve(battle, mon)
+    usable = usable_move_ids(battle, mon, ctx)
+    for move_slot, move_id in enumerate(ctx.sheet_moves(mon, own=True)):
+        if move_id not in usable:
+            continue
+        for target in battle.get_possible_showdown_targets(mon.moves[move_id], mon):
+            mask[move_action_index(move_slot, target, False)] = 1
+            if mega:
+                mask[move_action_index(move_slot, target, True)] = 1
+    if not is_trapped(battle, mon):
+        for slot in switch_mask_entries(battle, ctx):
+            mask[slot] = 1
+    if sum(mask) == 0:
+        mask[0] = 1
+    return mask
+
+
+def legal_mask_force_switch(battle: DoubleBattle, must_switch: bool, ctx: BattleContext) -> list[int]:
+    """Mask for a mid-turn replacement request: switches only, or pass for the other slot."""
+    mask = [0] * ACTION_SPACE_SIZE
+    if must_switch:
+        for slot in switch_mask_entries(battle, ctx):
+            mask[slot] = 1
+    if sum(mask) == 0:
+        mask[0] = 1
+    return mask

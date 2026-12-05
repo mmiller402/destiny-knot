@@ -1,0 +1,475 @@
+{
+ "adaptability": {
+  "stab_mult": 2
+ },
+ "aerilate": {
+  "converted_move_power_mult": 1.2,
+  "normal_moves_become_flying": 1
+ },
+ "aftermath": {},
+ "analytic": {},
+ "angerpoint": {},
+ "anticipation": {},
+ "armortail": {
+  "blocks_foe_priority": 1
+ },
+ "aromaveil": {},
+ "berserk": {},
+ "bigpecks": {},
+ "blaze": {
+  "low_hp_attack_mult_fire": 1.5
+ },
+ "bulletproof": {},
+ "cheekpouch": {},
+ "chlorophyll": {
+  "spe_mult_in_sun": 2
+ },
+ "clearbody": {
+  "immune_stat_drops": 1
+ },
+ "cloudnine": {
+  "negates_weather": 1
+ },
+ "competitive": {
+  "on_stat_drop_boost_spa": 2
+ },
+ "compoundeyes": {
+  "accuracy_mult": 1.3
+ },
+ "contrary": {
+  "inverts_stat_changes": 1
+ },
+ "corrosion": {},
+ "cudchew": {},
+ "curiousmedicine": {},
+ "cursedbody": {
+  "disable_on_hit_chance": 0.3
+ },
+ "cutecharm": {},
+ "damp": {},
+ "defiant": {
+  "on_stat_drop_boost_atk": 2
+ },
+ "disguise": {
+  "copies_or_changes_form": 1
+ },
+ "dragonize": {
+  "converted_move_power_mult": 1.2,
+  "normal_moves_become_dragon": 1
+ },
+ "drizzle": {
+  "on_entry_sets_weather_rain": 1
+ },
+ "drought": {
+  "on_entry_sets_weather_sun": 1
+ },
+ "dryskin": {
+  "absorb_heal_fraction": 0.25,
+  "absorbs_type_water": 1,
+  "defense_mult_fire": 1.25,
+  "defense_mult_water": 0
+ },
+ "earlybird": {},
+ "eartheater": {
+  "absorb_heal_fraction": 0.25,
+  "absorbs_type_ground": 1,
+  "defense_mult_ground": 0
+ },
+ "effectspore": {},
+ "electromorphosis": {},
+ "fairyaura": {
+  "attack_mult_fairy": 1.3301
+ },
+ "filter": {
+  "super_effective_taken_mult": 0.75
+ },
+ "flamebody": {
+  "contact_status_chance_brn": 0.3
+ },
+ "flashfire": {
+  "absorbs_type_fire": 1,
+  "defense_mult_fire": 0
+ },
+ "flowerveil": {},
+ "forecast": {
+  "copies_or_changes_form": 1
+ },
+ "friendguard": {
+  "ally_damage_taken_mult": 0.75
+ },
+ "frisk": {},
+ "furcoat": {
+  "stat_mult_def": 2
+ },
+ "galewings": {
+  "priority_bonus_flying_full_hp": 1
+ },
+ "gluttony": {},
+ "gooey": {},
+ "gorillatactics": {
+  "locks_move": 1,
+  "stat_mult_atk": 1.5
+ },
+ "guts": {
+  "atk_mult_when_statused": 1.5
+ },
+ "harvest": {},
+ "healer": {},
+ "heatproof": {
+  "defense_mult_fire": 0.5
+ },
+ "heavymetal": {},
+ "hospitality": {
+  "on_entry_heals_ally_fraction": 0.25
+ },
+ "hugepower": {
+  "stat_mult_atk": 2
+ },
+ "hungerswitch": {
+  "copies_or_changes_form": 1
+ },
+ "hustle": {
+  "accuracy_mult": 0.8,
+  "stat_mult_atk": 1.5
+ },
+ "hydration": {},
+ "hypercutter": {},
+ "icebody": {},
+ "illuminate": {},
+ "immunity": {
+  "immune_status_psn": 1,
+  "immune_status_tox": 1
+ },
+ "imposter": {
+  "copies_or_changes_form": 1
+ },
+ "infiltrator": {},
+ "innardsout": {},
+ "innerfocus": {
+  "immune_flinch": 1,
+  "immune_intimidate": 1
+ },
+ "insomnia": {
+  "immune_status_slp": 1
+ },
+ "intimidate": {
+  "on_entry_foe_boost_atk": -1
+ },
+ "ironfist": {
+  "flag_power_mult_punch": 1.2
+ },
+ "justified": {},
+ "keeneye": {},
+ "klutz": {},
+ "leafguard": {},
+ "levitate": {
+  "defense_mult_ground": 0
+ },
+ "lightmetal": {},
+ "lightningrod": {
+  "absorb_boost_spa": 1,
+  "absorbs_type_electric": 1,
+  "defense_mult_electric": 0,
+  "redirects_absorbed_type": 1
+ },
+ "limber": {
+  "immune_status_par": 1
+ },
+ "liquidvoice": {},
+ "longreach": {},
+ "magicbounce": {
+  "reflects_status_moves": 1
+ },
+ "magicguard": {
+  "immune_indirect_damage": 1
+ },
+ "magician": {},
+ "magmaarmor": {
+  "immune_status_frz": 1
+ },
+ "marvelscale": {
+  "def_mult_when_statused": 1.5
+ },
+ "megalauncher": {
+  "flag_power_mult_pulse": 1.5
+ },
+ "megasol": {
+  "acts_as_in_sun": 1
+ },
+ "merciless": {},
+ "mimicry": {
+  "changes_own_type": 1
+ },
+ "minus": {},
+ "mirrorarmor": {
+  "reflects_stat_drops": 1
+ },
+ "moldbreaker": {
+  "ignores_foe_abilities": 1
+ },
+ "moody": {},
+ "motordrive": {
+  "absorb_boost_spe": 1,
+  "absorbs_type_electric": 1,
+  "defense_mult_electric": 0
+ },
+ "moxie": {
+  "on_ko_boost_atk": 1
+ },
+ "multiscale": {
+  "damage_taken_mult_full_hp": 0.5
+ },
+ "mummy": {},
+ "naturalcure": {
+  "cures_status_on_switch_out": 1
+ },
+ "neutralizinggas": {},
+ "noguard": {
+  "never_misses": 1
+ },
+ "oblivious": {
+  "immune_intimidate": 1
+ },
+ "opportunist": {},
+ "overcoat": {
+  "immune_powder": 1,
+  "immune_weather_damage": 1
+ },
+ "overgrow": {
+  "low_hp_attack_mult_grass": 1.5
+ },
+ "owntempo": {
+  "immune_confusion": 1,
+  "immune_intimidate": 1
+ },
+ "parentalbond": {},
+ "pickpocket": {},
+ "pickup": {},
+ "piercingdrill": {
+  "bypasses_protect_contact": 1
+ },
+ "pixilate": {
+  "converted_move_power_mult": 1.2,
+  "normal_moves_become_fairy": 1
+ },
+ "plus": {},
+ "poisonheal": {},
+ "poisonpoint": {
+  "contact_status_chance_psn": 0.3
+ },
+ "poisontouch": {
+  "contact_move_poison_chance": 0.3
+ },
+ "prankster": {
+  "priority_bonus_status_moves": 1
+ },
+ "pressure": {},
+ "protean": {
+  "changes_own_type": 1
+ },
+ "purepower": {
+  "stat_mult_atk": 2
+ },
+ "purifyingsalt": {
+  "defense_mult_ghost": 0.5,
+  "immune_status_brn": 1,
+  "immune_status_frz": 1,
+  "immune_status_par": 1,
+  "immune_status_psn": 1,
+  "immune_status_slp": 1,
+  "immune_status_tox": 1
+ },
+ "queenlymajesty": {
+  "blocks_foe_priority": 1
+ },
+ "quickdraw": {
+  "move_first_chance": 0.3
+ },
+ "quickfeet": {
+  "spe_mult_when_statused": 1.5
+ },
+ "raindish": {},
+ "receiver": {},
+ "reckless": {
+  "recoil_move_mult": 1.2
+ },
+ "refrigerate": {
+  "converted_move_power_mult": 1.2,
+  "normal_moves_become_ice": 1
+ },
+ "regenerator": {
+  "heal_on_switch_out_fraction": 0.3333
+ },
+ "ripen": {},
+ "rivalry": {},
+ "rockhead": {
+  "no_recoil_damage": 1
+ },
+ "roughskin": {
+  "contact_damage_fraction": 0.125
+ },
+ "sandforce": {},
+ "sandrush": {
+  "spe_mult_in_sand": 2
+ },
+ "sandspit": {},
+ "sandstream": {
+  "on_entry_sets_weather_sand": 1
+ },
+ "sandveil": {
+  "immune_weather_damage": 1
+ },
+ "sapsipper": {
+  "absorb_boost_atk": 1,
+  "absorbs_type_grass": 1,
+  "defense_mult_grass": 0
+ },
+ "scrappy": {
+  "immune_intimidate": 1
+ },
+ "screencleaner": {},
+ "shadowtag": {
+  "traps_foes": 1
+ },
+ "sharpness": {
+  "flag_power_mult_slicing": 1.5
+ },
+ "shedskin": {},
+ "sheerforce": {
+  "secondary_effect_move_mult": 1.3
+ },
+ "shellarmor": {
+  "immune_crits": 1
+ },
+ "shielddust": {},
+ "simple": {
+  "doubles_stat_changes": 1
+ },
+ "skilllink": {},
+ "slushrush": {
+  "spe_mult_in_snow": 2
+ },
+ "sniper": {
+  "crit_damage_mult": 1.5
+ },
+ "snowcloak": {},
+ "snowwarning": {
+  "on_entry_sets_weather_snow": 1
+ },
+ "solarpower": {
+  "spa_mult_in_sun": 1.5
+ },
+ "solidrock": {
+  "super_effective_taken_mult": 0.75
+ },
+ "soundproof": {
+  "immune_sound": 1
+ },
+ "speedboost": {
+  "spe_boost_each_turn": 1
+ },
+ "spicyspray": {
+  "on_damaged_burns_attacker": 1
+ },
+ "stall": {},
+ "stalwart": {},
+ "stamina": {
+  "on_hit_boost_def": 1
+ },
+ "stancechange": {
+  "copies_or_changes_form": 1
+ },
+ "static": {
+  "contact_status_chance_par": 0.3
+ },
+ "steadfast": {},
+ "stench": {},
+ "stickyhold": {},
+ "strongjaw": {
+  "flag_power_mult_bite": 1.5
+ },
+ "sturdy": {
+  "survives_hit_from_full_hp": 1
+ },
+ "superluck": {
+  "crit_stage_bonus": 1
+ },
+ "supersweetsyrup": {
+  "on_entry_foe_boost_evasion": -1
+ },
+ "supremeoverlord": {},
+ "surgesurfer": {
+  "spe_mult_on_electric_terrain": 2
+ },
+ "swarm": {
+  "low_hp_attack_mult_bug": 1.5
+ },
+ "sweetveil": {
+  "immune_status_slp": 1
+ },
+ "swiftswim": {
+  "spe_mult_in_rain": 2
+ },
+ "symbiosis": {},
+ "synchronize": {},
+ "tangledfeet": {},
+ "technician": {
+  "low_power_move_mult": 1.5
+ },
+ "telepathy": {},
+ "thickfat": {
+  "defense_mult_fire": 0.5,
+  "defense_mult_ice": 0.5
+ },
+ "torrent": {
+  "low_hp_attack_mult_water": 1.5
+ },
+ "toughclaws": {
+  "flag_power_mult_contact": 1.3
+ },
+ "toxicdebris": {},
+ "trace": {
+  "copies_or_changes_form": 1
+ },
+ "unaware": {
+  "ignores_foe_boosts": 1
+ },
+ "unburden": {
+  "spe_mult_after_item_lost": 2
+ },
+ "unnerve": {
+  "blocks_foe_berries": 1
+ },
+ "unseenfist": {
+  "bypasses_protect_contact": 1
+ },
+ "vitalspirit": {
+  "immune_status_slp": 1
+ },
+ "voltabsorb": {
+  "absorb_heal_fraction": 0.25,
+  "absorbs_type_electric": 1,
+  "defense_mult_electric": 0
+ },
+ "wanderingspirit": {},
+ "waterabsorb": {
+  "absorb_heal_fraction": 0.25,
+  "absorbs_type_water": 1,
+  "defense_mult_water": 0
+ },
+ "waterbubble": {
+  "attack_mult_water": 2,
+  "defense_mult_fire": 0.5,
+  "immune_status_brn": 1
+ },
+ "weakarmor": {
+  "on_hit_boost_def": -1,
+  "on_hit_boost_spe": 2
+ },
+ "whitesmoke": {
+  "immune_stat_drops": 1
+ },
+ "zerotohero": {
+  "copies_or_changes_form": 1
+ }
+}

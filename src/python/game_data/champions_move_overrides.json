@@ -1,0 +1,832 @@
+{
+ "absorb": {
+  "isNonstandard": "Past"
+ },
+ "acid": {
+  "isNonstandard": "Past"
+ },
+ "aeroblast": {
+  "isNonstandard": "Past"
+ },
+ "anchorshot": {
+  "basePower": 90
+ },
+ "appleacid": {
+  "basePower": 90
+ },
+ "armthrust": {
+  "isNonstandard": "Past"
+ },
+ "astonish": {
+  "isNonstandard": "Past"
+ },
+ "astralbarrage": {
+  "basePower": 110,
+  "isNonstandard": "Past"
+ },
+ "attackorder": {
+  "isNonstandard": "Past"
+ },
+ "aurorabeam": {
+  "isNonstandard": "Past"
+ },
+ "banefulbunker": {
+  "pp": 5
+ },
+ "beakblast": {
+  "basePower": 120,
+  "pp": 5
+ },
+ "behemothbash": {
+  "isNonstandard": "Past"
+ },
+ "behemothblade": {
+  "isNonstandard": "Past"
+ },
+ "blazingtorque": {
+  "isNonstandard": "Past"
+ },
+ "bleakwindstorm": {
+  "isNonstandard": "Past"
+ },
+ "bloodmoon": {
+  "basePower": 130,
+  "isNonstandard": "Past"
+ },
+ "blueflare": {
+  "isNonstandard": "Past"
+ },
+ "boltbeak": {
+  "basePower": 80
+ },
+ "boltstrike": {
+  "isNonstandard": "Past"
+ },
+ "bonerush": {
+  "basePower": 30
+ },
+ "branchpoke": {
+  "isNonstandard": "Past"
+ },
+ "brine": {
+  "isNonstandard": "Past"
+ },
+ "bubblebeam": {
+  "isNonstandard": "Past"
+ },
+ "burningbulwark": {
+  "isNonstandard": "Past"
+ },
+ "burnup": {
+  "isNonstandard": null
+ },
+ "celebrate": {
+  "isNonstandard": "Past"
+ },
+ "chloroblast": {
+  "isNonstandard": "Past"
+ },
+ "clangoroussoul": {
+  "accuracy": true
+ },
+ "collisioncourse": {
+  "isNonstandard": "Past"
+ },
+ "combattorque": {
+  "isNonstandard": "Past"
+ },
+ "confide": {
+  "isNonstandard": "Past"
+ },
+ "confusion": {
+  "isNonstandard": "Past"
+ },
+ "conversion": {
+  "isNonstandard": "Past"
+ },
+ "conversion2": {
+  "isNonstandard": "Past"
+ },
+ "corrosivegas": {
+  "isNonstandard": null
+ },
+ "crabhammer": {
+  "accuracy": 95
+ },
+ "crushclaw": {
+  "flags": {
+   "contact": 1,
+   "metronome": 1,
+   "mirror": 1,
+   "protect": 1,
+   "slicing": 1
+  }
+ },
+ "crushgrip": {
+  "isNonstandard": "Past"
+ },
+ "curse": {
+  "volatileStatus": {
+   "__remove__": true
+  }
+ },
+ "cut": {
+  "isNonstandard": "Past"
+ },
+ "darkvoid": {
+  "isNonstandard": "Past"
+ },
+ "defendorder": {
+  "isNonstandard": "Past"
+ },
+ "defensecurl": {
+  "isNonstandard": "Past"
+ },
+ "diamondstorm": {
+  "isNonstandard": "Past"
+ },
+ "direclaw": {
+  "flags": {
+   "contact": 1,
+   "metronome": 1,
+   "mirror": 1,
+   "protect": 1,
+   "slicing": 1
+  },
+  "secondary": {
+   "chance": 30
+  }
+ },
+ "disarmingvoice": {
+  "isNonstandard": "Past"
+ },
+ "doodle": {
+  "isNonstandard": "Past"
+ },
+ "doomdesire": {
+  "isNonstandard": "Past"
+ },
+ "doublekick": {
+  "isNonstandard": "Past"
+ },
+ "doubleshock": {
+  "flags": {
+   "contact": 1,
+   "mirror": 1,
+   "protect": 1,
+   "punch": 1
+  }
+ },
+ "dragonascent": {
+  "isNonstandard": "Past"
+ },
+ "dragonbreath": {
+  "isNonstandard": "Past"
+ },
+ "dragoncheer": {
+  "flags": {
+   "allyanim": 1,
+   "bypasssub": 1,
+   "metronome": 1,
+   "sound": 1
+  }
+ },
+ "dragonclaw": {
+  "flags": {
+   "contact": 1,
+   "metronome": 1,
+   "mirror": 1,
+   "protect": 1,
+   "slicing": 1
+  }
+ },
+ "dragonenergy": {
+  "isNonstandard": "Past"
+ },
+ "dragonhammer": {
+  "basePower": 100,
+  "isNonstandard": "Past"
+ },
+ "dreameater": {
+  "isNonstandard": "Past"
+ },
+ "dynamaxcannon": {
+  "isNonstandard": "Past"
+ },
+ "echoedvoice": {
+  "isNonstandard": "Past"
+ },
+ "electrify": {
+  "isNonstandard": null
+ },
+ "electrodrift": {
+  "isNonstandard": "Past"
+ },
+ "ember": {
+  "isNonstandard": "Past"
+ },
+ "esperwing": {
+  "isNonstandard": "Past"
+ },
+ "fairywind": {
+  "isNonstandard": "Past"
+ },
+ "falsesurrender": {
+  "isNonstandard": "Past"
+ },
+ "falseswipe": {
+  "isNonstandard": "Past"
+ },
+ "fierywrath": {
+  "isNonstandard": "Past"
+ },
+ "filletaway": {
+  "isNonstandard": "Past"
+ },
+ "firelash": {
+  "basePower": 90
+ },
+ "firepledge": {
+  "isNonstandard": "Past"
+ },
+ "firstimpression": {
+  "basePower": 100
+ },
+ "fishiousrend": {
+  "basePower": 80
+ },
+ "flamewheel": {
+  "isNonstandard": "Past"
+ },
+ "fleurcannon": {
+  "isNonstandard": "Past"
+ },
+ "floralhealing": {
+  "isNonstandard": "Past"
+ },
+ "forcepalm": {
+  "isNonstandard": "Past"
+ },
+ "freezedry": {
+  "secondary": {
+   "__remove__": true
+  }
+ },
+ "freezeshock": {
+  "isNonstandard": "Past"
+ },
+ "freezingglare": {
+  "isNonstandard": "Past"
+ },
+ "furyattack": {
+  "isNonstandard": "Past"
+ },
+ "furycutter": {
+  "isNonstandard": "Past"
+ },
+ "furyswipes": {
+  "isNonstandard": "Past"
+ },
+ "fusionbolt": {
+  "isNonstandard": "Past"
+ },
+ "fusionflare": {
+  "isNonstandard": "Past"
+ },
+ "geargrind": {
+  "accuracy": 90,
+  "basePower": 60
+ },
+ "glaciallance": {
+  "isNonstandard": "Past"
+ },
+ "glaciate": {
+  "isNonstandard": "Past"
+ },
+ "grasspledge": {
+  "isNonstandard": "Past"
+ },
+ "gravapple": {
+  "basePower": 90
+ },
+ "growl": {
+  "isNonstandard": "Past"
+ },
+ "growth": {
+  "type": "Grass"
+ },
+ "gust": {
+  "isNonstandard": "Past"
+ },
+ "happyhour": {
+  "isNonstandard": "Past"
+ },
+ "harden": {
+  "isNonstandard": "Past"
+ },
+ "headbutt": {
+  "isNonstandard": "Past"
+ },
+ "heartswap": {
+  "isNonstandard": "Past"
+ },
+ "holdback": {
+  "isNonstandard": "Past"
+ },
+ "holdhands": {
+  "isNonstandard": "Past"
+ },
+ "honeclaws": {
+  "isNonstandard": "Past"
+ },
+ "hornattack": {
+  "isNonstandard": "Past"
+ },
+ "howl": {
+  "flags": {
+   "bypasssub": 1,
+   "metronome": 1,
+   "snatch": 1,
+   "sound": 1
+  }
+ },
+ "hydrosteam": {
+  "isNonstandard": "Past"
+ },
+ "hyperdrill": {
+  "basePower": 120,
+  "isNonstandard": "Past"
+ },
+ "hyperspacefury": {
+  "isNonstandard": "Past"
+ },
+ "hyperspacehole": {
+  "isNonstandard": "Past"
+ },
+ "iceburn": {
+  "isNonstandard": "Past"
+ },
+ "incinerate": {
+  "isNonstandard": "Past"
+ },
+ "infernalparade": {
+  "basePower": 65
+ },
+ "ironhead": {
+  "secondary": {
+   "chance": 20,
+   "volatileStatus": "flinch"
+  }
+ },
+ "ivycudgel": {
+  "isNonstandard": "Past"
+ },
+ "judgment": {
+  "isNonstandard": "Past"
+ },
+ "junglehealing": {
+  "isNonstandard": "Past"
+ },
+ "kingsshield": {
+  "isNonstandard": null,
+  "pp": 5
+ },
+ "leafage": {
+  "isNonstandard": "Past"
+ },
+ "leer": {
+  "isNonstandard": "Past"
+ },
+ "lick": {
+  "isNonstandard": "Past"
+ },
+ "lightofruin": {
+  "isNonstandard": null
+ },
+ "lunarblessing": {
+  "isNonstandard": "Past"
+ },
+ "lunardance": {
+  "isNonstandard": "Past"
+ },
+ "lusterpurge": {
+  "isNonstandard": "Past"
+ },
+ "magicalleaf": {
+  "isNonstandard": "Past"
+ },
+ "magicaltorque": {
+  "isNonstandard": "Past"
+ },
+ "magmastorm": {
+  "isNonstandard": "Past"
+ },
+ "makeitrain": {
+  "accuracy": 95,
+  "self": {
+   "boosts": {
+    "spa": -2
+   }
+  }
+ },
+ "malignantchain": {
+  "isNonstandard": "Past"
+ },
+ "megadrain": {
+  "isNonstandard": "Past"
+ },
+ "megapunch": {
+  "isNonstandard": "Past"
+ },
+ "metalclaw": {
+  "flags": {
+   "contact": 1,
+   "metronome": 1,
+   "mirror": 1,
+   "protect": 1,
+   "slicing": 1
+  },
+  "isNonstandard": "Past"
+ },
+ "meteorassault": {
+  "basePower": 170,
+  "isNonstandard": null
+ },
+ "metronome": {
+  "isNonstandard": "Past"
+ },
+ "mightycleave": {
+  "isNonstandard": "Past"
+ },
+ "milkdrink": {
+  "target": "adjacentAllyOrSelf"
+ },
+ "mimic": {
+  "isNonstandard": "Past"
+ },
+ "mist": {
+  "isNonstandard": "Past"
+ },
+ "mistball": {
+  "isNonstandard": "Past"
+ },
+ "moonblast": {
+  "secondary": {
+   "boosts": {
+    "spa": -1
+   },
+   "chance": 10
+  }
+ },
+ "moongeistbeam": {
+  "isNonstandard": "Past"
+ },
+ "mountaingale": {
+  "basePower": 120
+ },
+ "mysticalpower": {
+  "isNonstandard": "Past"
+ },
+ "nightdaze": {
+  "basePower": 90
+ },
+ "nightslash": {
+  "pp": 20
+ },
+ "nihillight": {
+  "pp": 5
+ },
+ "noretreat": {
+  "condition": {}
+ },
+ "noxioustorque": {
+  "isNonstandard": "Past"
+ },
+ "obstruct": {
+  "pp": 5
+ },
+ "octolock": {
+  "isNonstandard": null
+ },
+ "orderup": {
+  "isNonstandard": "Past"
+ },
+ "originpulse": {
+  "isNonstandard": "Past"
+ },
+ "payday": {
+  "isNonstandard": "Past"
+ },
+ "peck": {
+  "isNonstandard": "Past"
+ },
+ "photongeyser": {
+  "isNonstandard": "Past"
+ },
+ "playnice": {
+  "isNonstandard": "Past"
+ },
+ "poisongas": {
+  "isNonstandard": "Past"
+ },
+ "poisonsting": {
+  "isNonstandard": "Past"
+ },
+ "poisontail": {
+  "isNonstandard": "Past"
+ },
+ "powdersnow": {
+  "isNonstandard": "Past"
+ },
+ "powershift": {
+  "isNonstandard": null
+ },
+ "precipiceblades": {
+  "isNonstandard": "Past"
+ },
+ "present": {
+  "isNonstandard": "Past"
+ },
+ "prismaticlaser": {
+  "isNonstandard": "Past"
+ },
+ "protect": {
+  "pp": 5
+ },
+ "psybeam": {
+  "isNonstandard": "Past"
+ },
+ "psyblade": {
+  "isNonstandard": "Past"
+ },
+ "psychoboost": {
+  "isNonstandard": "Past"
+ },
+ "psyshieldbash": {
+  "basePower": 90
+ },
+ "psystrike": {
+  "isNonstandard": "Past"
+ },
+ "purify": {
+  "pp": 5
+ },
+ "razorleaf": {
+  "isNonstandard": "Past"
+ },
+ "relicsong": {
+  "isNonstandard": "Past"
+ },
+ "retaliate": {
+  "isNonstandard": "Past"
+ },
+ "revelationdance": {
+  "basePower": 100,
+  "isNonstandard": "Past"
+ },
+ "roaroftime": {
+  "isNonstandard": "Past"
+ },
+ "rocksmash": {
+  "isNonstandard": "Past"
+ },
+ "rockthrow": {
+  "isNonstandard": "Past"
+ },
+ "rollout": {
+  "isNonstandard": "Past"
+ },
+ "ruination": {
+  "isNonstandard": "Past"
+ },
+ "sacredfire": {
+  "isNonstandard": "Past"
+ },
+ "sandattack": {
+  "isNonstandard": "Past"
+ },
+ "sandsearstorm": {
+  "isNonstandard": "Past"
+ },
+ "sandstorm": {
+  "pp": 5
+ },
+ "scratch": {
+  "isNonstandard": "Past"
+ },
+ "secretsword": {
+  "isNonstandard": "Past"
+ },
+ "seedflare": {
+  "isNonstandard": "Past"
+ },
+ "shadowclaw": {
+  "flags": {
+   "contact": 1,
+   "metronome": 1,
+   "mirror": 1,
+   "protect": 1,
+   "slicing": 1
+  }
+ },
+ "shadowforce": {
+  "isNonstandard": "Past"
+ },
+ "shelltrap": {
+  "pp": 10
+ },
+ "shockwave": {
+  "isNonstandard": "Past"
+ },
+ "shoreup": {
+  "isNonstandard": "Past"
+ },
+ "silktrap": {
+  "isNonstandard": "Past"
+ },
+ "sketch": {
+  "isNonstandard": "Past"
+ },
+ "slam": {
+  "isNonstandard": "Past"
+ },
+ "slash": {
+  "basePower": 80
+ },
+ "sludge": {
+  "isNonstandard": "Past"
+ },
+ "smog": {
+  "isNonstandard": "Past"
+ },
+ "smokescreen": {
+  "isNonstandard": "Past"
+ },
+ "snaptrap": {
+  "isNonstandard": null,
+  "type": "Steel"
+ },
+ "snipeshot": {
+  "basePower": 85
+ },
+ "snowscape": {
+  "pp": 5
+ },
+ "spacialrend": {
+  "isNonstandard": "Past"
+ },
+ "spark": {
+  "isNonstandard": "Past"
+ },
+ "spikyshield": {
+  "pp": 5
+ },
+ "spinout": {
+  "isNonstandard": "Past",
+  "pp": 10
+ },
+ "spiritshackle": {
+  "basePower": 90
+ },
+ "splash": {
+  "isNonstandard": "Past"
+ },
+ "springtidestorm": {
+  "isNonstandard": "Past"
+ },
+ "steameruption": {
+  "isNonstandard": "Past"
+ },
+ "stomp": {
+  "isNonstandard": "Past"
+ },
+ "stormthrow": {
+  "isNonstandard": null
+ },
+ "strangesteam": {
+  "isNonstandard": "Past"
+ },
+ "strength": {
+  "isNonstandard": "Past"
+ },
+ "strengthsap": {
+  "pp": 5
+ },
+ "sunsteelstrike": {
+  "isNonstandard": "Past"
+ },
+ "supersonic": {
+  "isNonstandard": "Past"
+ },
+ "surgingstrikes": {
+  "isNonstandard": "Past"
+ },
+ "swift": {
+  "isNonstandard": "Past"
+ },
+ "syrupbomb": {
+  "accuracy": 90
+ },
+ "tachyoncutter": {
+  "isNonstandard": "Past"
+ },
+ "tackle": {
+  "isNonstandard": "Past"
+ },
+ "tailglow": {
+  "isNonstandard": "Past"
+ },
+ "tailwhip": {
+  "isNonstandard": "Past"
+ },
+ "takedown": {
+  "isNonstandard": "Past"
+ },
+ "takeheart": {
+  "isNonstandard": "Past"
+ },
+ "tarshot": {
+  "isNonstandard": "Past"
+ },
+ "teleport": {
+  "isNonstandard": "Past"
+ },
+ "terablast": {
+  "isNonstandard": "Past"
+ },
+ "terastarstorm": {
+  "isNonstandard": "Past"
+ },
+ "thundercage": {
+  "isNonstandard": "Past"
+ },
+ "thunderclap": {
+  "isNonstandard": "Past"
+ },
+ "thunderouskick": {
+  "isNonstandard": "Past"
+ },
+ "thundershock": {
+  "isNonstandard": "Past"
+ },
+ "toxicthread": {
+  "boosts": {
+   "spe": -2
+  }
+ },
+ "trickortreat": {
+  "isNonstandard": null
+ },
+ "tripledive": {
+  "basePower": 35,
+  "isNonstandard": "Past"
+ },
+ "triplekick": {
+  "isNonstandard": "Past"
+ },
+ "tropkick": {
+  "basePower": 85
+ },
+ "twister": {
+  "isNonstandard": "Past"
+ },
+ "vcreate": {
+  "isNonstandard": "Past"
+ },
+ "victorydance": {
+  "isNonstandard": "Past"
+ },
+ "vinewhip": {
+  "isNonstandard": "Past"
+ },
+ "visegrip": {
+  "isNonstandard": "Past"
+ },
+ "watergun": {
+  "isNonstandard": "Past"
+ },
+ "waterpledge": {
+  "isNonstandard": "Past"
+ },
+ "wickedblow": {
+  "isNonstandard": "Past"
+ },
+ "wickedtorque": {
+  "isNonstandard": "Past"
+ },
+ "wildboltstorm": {
+  "isNonstandard": "Past"
+ },
+ "wingattack": {
+  "isNonstandard": "Past"
+ },
+ "wish": {
+  "pp": 5
+ },
+ "withdraw": {
+  "isNonstandard": "Past"
+ },
+ "workup": {
+  "isNonstandard": "Past"
+ }
+}

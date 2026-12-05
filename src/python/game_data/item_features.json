@@ -1,0 +1,561 @@
+{
+ "abomasite": {
+  "category_mega_stone": 1
+ },
+ "absolite": {
+  "category_mega_stone": 1
+ },
+ "absolitez": {
+  "category_mega_stone": 1
+ },
+ "aerodactylite": {
+  "category_mega_stone": 1
+ },
+ "aggronite": {
+  "category_mega_stone": 1
+ },
+ "alakazite": {
+  "category_mega_stone": 1
+ },
+ "altarianite": {
+  "category_mega_stone": 1
+ },
+ "ampharosite": {
+  "category_mega_stone": 1
+ },
+ "aspearberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_status_frz": 1
+ },
+ "audinite": {
+  "category_mega_stone": 1
+ },
+ "babiriberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_steel": 0.5
+ },
+ "banettite": {
+  "category_mega_stone": 1
+ },
+ "barbaracite": {
+  "category_mega_stone": 1
+ },
+ "baxcalibrite": {
+  "category_mega_stone": 1
+ },
+ "beedrillite": {
+  "category_mega_stone": 1
+ },
+ "blackbelt": {
+  "attack_mult_fighting": 1.2,
+  "category_type_boost": 1
+ },
+ "blackglasses": {
+  "attack_mult_dark": 1.2,
+  "category_type_boost": 1
+ },
+ "blastoisinite": {
+  "category_mega_stone": 1
+ },
+ "blazikenite": {
+  "category_mega_stone": 1
+ },
+ "brightpowder": {
+  "category_utility": 1,
+  "foe_accuracy_mult": 0.8999
+ },
+ "cameruptite": {
+  "category_mega_stone": 1
+ },
+ "chandelurite": {
+  "category_mega_stone": 1
+ },
+ "charcoal": {
+  "attack_mult_fire": 1.2,
+  "category_type_boost": 1
+ },
+ "charizarditex": {
+  "category_mega_stone": 1
+ },
+ "charizarditey": {
+  "category_mega_stone": 1
+ },
+ "chartiberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_rock": 0.5
+ },
+ "cheriberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_status_par": 1
+ },
+ "chesnaughtite": {
+  "category_mega_stone": 1
+ },
+ "chestoberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_status_slp": 1
+ },
+ "chilanberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_normal": 0.5
+ },
+ "chimechite": {
+  "category_mega_stone": 1
+ },
+ "choiceband": {
+  "category_choice": 1,
+  "locks_move": 1,
+  "stat_mult_atk": 1.5
+ },
+ "choicescarf": {
+  "category_choice": 1,
+  "locks_move": 1,
+  "stat_mult_spe": 1.5
+ },
+ "choicespecs": {
+  "category_choice": 1,
+  "locks_move": 1,
+  "stat_mult_spa": 1.5
+ },
+ "chopleberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_fighting": 0.5
+ },
+ "clefablite": {
+  "category_mega_stone": 1
+ },
+ "cobaberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_flying": 0.5
+ },
+ "colburberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_dark": 0.5
+ },
+ "crabominite": {
+  "category_mega_stone": 1
+ },
+ "crucibellite": {
+  "category_mega_stone": 1
+ },
+ "darkranite": {
+  "category_mega_stone": 1
+ },
+ "delphoxite": {
+  "category_mega_stone": 1
+ },
+ "diancite": {
+  "category_mega_stone": 1
+ },
+ "dragalgite": {
+  "category_mega_stone": 1
+ },
+ "dragonfang": {
+  "attack_mult_dragon": 1.2,
+  "category_type_boost": 1
+ },
+ "dragoninite": {
+  "category_mega_stone": 1
+ },
+ "drampanite": {
+  "category_mega_stone": 1
+ },
+ "eelektrossite": {
+  "category_mega_stone": 1
+ },
+ "emboarite": {
+  "category_mega_stone": 1
+ },
+ "excadrite": {
+  "category_mega_stone": 1
+ },
+ "fairyfeather": {
+  "attack_mult_fairy": 1.2,
+  "category_type_boost": 1
+ },
+ "falinksite": {
+  "category_mega_stone": 1
+ },
+ "feraligite": {
+  "category_mega_stone": 1
+ },
+ "floettite": {
+  "category_mega_stone": 1
+ },
+ "focusband": {
+  "category_survival": 1,
+  "survive_ko_chance": 0.1
+ },
+ "focussash": {
+  "category_survival": 1,
+  "consumable": 1,
+  "survives_hit_from_full_hp": 1
+ },
+ "froslassite": {
+  "category_mega_stone": 1
+ },
+ "galladite": {
+  "category_mega_stone": 1
+ },
+ "garchompite": {
+  "category_mega_stone": 1
+ },
+ "garchompitez": {
+  "category_mega_stone": 1
+ },
+ "gardevoirite": {
+  "category_mega_stone": 1
+ },
+ "gengarite": {
+  "category_mega_stone": 1
+ },
+ "glalitite": {
+  "category_mega_stone": 1
+ },
+ "glimmoranite": {
+  "category_mega_stone": 1
+ },
+ "golisopite": {
+  "category_mega_stone": 1
+ },
+ "golurkite": {
+  "category_mega_stone": 1
+ },
+ "greninjite": {
+  "category_mega_stone": 1
+ },
+ "gyaradosite": {
+  "category_mega_stone": 1
+ },
+ "habanberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_dragon": 0.5
+ },
+ "hardstone": {
+  "attack_mult_rock": 1.2,
+  "category_type_boost": 1
+ },
+ "hawluchanite": {
+  "category_mega_stone": 1
+ },
+ "heatranite": {
+  "category_mega_stone": 1
+ },
+ "heracronite": {
+  "category_mega_stone": 1
+ },
+ "houndoominite": {
+  "category_mega_stone": 1
+ },
+ "kangaskhanite": {
+  "category_mega_stone": 1
+ },
+ "kasibberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_ghost": 0.5
+ },
+ "kebiaberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_poison": 0.5
+ },
+ "kingsrock": {
+  "category_damage_boost": 1,
+  "flinch_chance_on_hit": 0.1
+ },
+ "latiasite": {
+  "category_mega_stone": 1
+ },
+ "latiosite": {
+  "category_mega_stone": 1
+ },
+ "leftovers": {
+  "category_passive_heal": 1,
+  "heal_per_turn_fraction": 0.0625
+ },
+ "leppaberry": {
+  "category_utility": 1,
+  "consumable": 1,
+  "restores_pp": 10
+ },
+ "lightball": {
+  "category_damage_boost": 1,
+  "stat_mult_atk": 2,
+  "stat_mult_spa": 2
+ },
+ "lopunnite": {
+  "category_mega_stone": 1
+ },
+ "lucarionite": {
+  "category_mega_stone": 1
+ },
+ "lucarionitez": {
+  "category_mega_stone": 1
+ },
+ "lumberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_confusion": 1,
+  "cures_major_status": 1
+ },
+ "magearnite": {
+  "category_mega_stone": 1
+ },
+ "magnet": {
+  "attack_mult_electric": 1.2,
+  "category_type_boost": 1
+ },
+ "malamarite": {
+  "category_mega_stone": 1
+ },
+ "manectite": {
+  "category_mega_stone": 1
+ },
+ "mawilite": {
+  "category_mega_stone": 1
+ },
+ "medichamite": {
+  "category_mega_stone": 1
+ },
+ "meganiumite": {
+  "category_mega_stone": 1
+ },
+ "mentalherb": {
+  "category_herb": 1,
+  "consumable": 1,
+  "cures_move_restrictions": 1
+ },
+ "meowsticite": {
+  "category_mega_stone": 1
+ },
+ "metagrossite": {
+  "category_mega_stone": 1
+ },
+ "metalcoat": {
+  "attack_mult_steel": 1.2,
+  "category_type_boost": 1
+ },
+ "mewtwonitex": {
+  "category_mega_stone": 1
+ },
+ "mewtwonitey": {
+  "category_mega_stone": 1
+ },
+ "miracleseed": {
+  "attack_mult_grass": 1.2,
+  "category_type_boost": 1
+ },
+ "mysticwater": {
+  "attack_mult_water": 1.2,
+  "category_type_boost": 1
+ },
+ "nevermeltice": {
+  "attack_mult_ice": 1.2,
+  "category_type_boost": 1
+ },
+ "null": {},
+ "occaberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_fire": 0.5
+ },
+ "oranberry": {
+  "category_heal_berry": 1,
+  "consumable": 1,
+  "heal_flat_hp": 10,
+  "heal_trigger_hp_fraction": 0.5
+ },
+ "passhoberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_water": 0.5
+ },
+ "payapaberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_psychic": 0.5
+ },
+ "pechaberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_status_psn": 1,
+  "cures_status_tox": 1
+ },
+ "persimberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_confusion": 1
+ },
+ "pidgeotite": {
+  "category_mega_stone": 1
+ },
+ "pinsirite": {
+  "category_mega_stone": 1
+ },
+ "poisonbarb": {
+  "attack_mult_poison": 1.2,
+  "category_type_boost": 1
+ },
+ "pyroarite": {
+  "category_mega_stone": 1
+ },
+ "quickclaw": {
+  "category_utility": 1,
+  "move_first_chance": 0.2
+ },
+ "raichunitex": {
+  "category_mega_stone": 1
+ },
+ "raichunitey": {
+  "category_mega_stone": 1
+ },
+ "rawstberry": {
+  "category_status_berry": 1,
+  "consumable": 1,
+  "cures_status_brn": 1
+ },
+ "rindoberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_grass": 0.5
+ },
+ "roseliberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_fairy": 0.5
+ },
+ "sablenite": {
+  "category_mega_stone": 1
+ },
+ "salamencite": {
+  "category_mega_stone": 1
+ },
+ "sceptilite": {
+  "category_mega_stone": 1
+ },
+ "scizorite": {
+  "category_mega_stone": 1
+ },
+ "scolipite": {
+  "category_mega_stone": 1
+ },
+ "scopelens": {
+  "category_damage_boost": 1,
+  "crit_stage_bonus": 1
+ },
+ "scovillainite": {
+  "category_mega_stone": 1
+ },
+ "scraftinite": {
+  "category_mega_stone": 1
+ },
+ "sharpbeak": {
+  "attack_mult_flying": 1.2,
+  "category_type_boost": 1
+ },
+ "sharpedonite": {
+  "category_mega_stone": 1
+ },
+ "shellbell": {
+  "category_passive_heal": 1,
+  "heal_on_damage_dealt_fraction": 0.125
+ },
+ "shucaberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_ground": 0.5
+ },
+ "silkscarf": {
+  "attack_mult_normal": 1.2,
+  "category_type_boost": 1
+ },
+ "silverpowder": {
+  "attack_mult_bug": 1.2,
+  "category_type_boost": 1
+ },
+ "sitrusberry": {
+  "category_heal_berry": 1,
+  "consumable": 1,
+  "heal_fraction": 0.25,
+  "heal_trigger_hp_fraction": 0.5
+ },
+ "skarmorite": {
+  "category_mega_stone": 1
+ },
+ "slowbronite": {
+  "category_mega_stone": 1
+ },
+ "softsand": {
+  "attack_mult_ground": 1.2,
+  "category_type_boost": 1
+ },
+ "spelltag": {
+  "attack_mult_ghost": 1.2,
+  "category_type_boost": 1
+ },
+ "staraptite": {
+  "category_mega_stone": 1
+ },
+ "starminite": {
+  "category_mega_stone": 1
+ },
+ "steelixite": {
+  "category_mega_stone": 1
+ },
+ "swampertite": {
+  "category_mega_stone": 1
+ },
+ "tangaberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_bug": 0.5
+ },
+ "tatsugirinite": {
+  "category_mega_stone": 1
+ },
+ "twistedspoon": {
+  "attack_mult_psychic": 1.2,
+  "category_type_boost": 1
+ },
+ "tyranitarite": {
+  "category_mega_stone": 1
+ },
+ "venusaurite": {
+  "category_mega_stone": 1
+ },
+ "victreebelite": {
+  "category_mega_stone": 1
+ },
+ "wacanberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_electric": 0.5
+ },
+ "whiteherb": {
+  "category_herb": 1,
+  "consumable": 1,
+  "restores_lowered_stats": 1
+ },
+ "yacheberry": {
+  "category_resist_berry": 1,
+  "consumable": 1,
+  "resist_berry_mult_ice": 0.5
+ },
+ "zeraorite": {
+  "category_mega_stone": 1
+ },
+ "zygardite": {
+  "category_mega_stone": 1
+ }
+}
