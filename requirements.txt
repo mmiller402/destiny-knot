@@ -5,3 +5,9 @@ poke_env==0.17.0     # Showdown client, battle tracking (pins websockets==16.1.1
 torch==2.15.0        # models (CPU build; install a CUDA build separately for GPU training)
 numpy==2.5.5         # dataset arrays
 httpx[http2]==0.29.0 # replay scraper
+
+# Only for exporting / viewing the networks (export_onnx.py)
+onnx==1.23.2
+onnxscript==0.7.2
+onnxruntime==1.32.0
+netron==9.3.9

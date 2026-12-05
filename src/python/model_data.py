@@ -168,6 +168,7 @@ def sheet_arrays(shard: dict, battle_rows: np.ndarray, normalize: Normalizer) ->
     out["rating"] = normalize("battle_rating", np.asarray(shard["battle_rating"])[battle_rows], shard, battle_rows)
     out["rating_known"] = np.asarray(shard["battle_rating_known"])[battle_rows].astype(np.float32)
     out["won"] = np.asarray(shard["battle_won"])[battle_rows].astype(np.float32)
+    out["format"] = np.asarray(shard["battle_format"])[battle_rows].astype(np.int64)
     return out
 
 

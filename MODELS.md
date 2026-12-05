@@ -114,13 +114,36 @@ Target vector = trunk output of the Pokemon in that position (ally or opponent a
 
 Forfeits need no special case: `battle_won` is already 0 for the player who forfeited.
 
-## Use in MCTS
+## Search
 
-- Policy prior for a joint doubles action: P(a) x P(b | a).
-- Opponent prior from the opponent policy head; hidden opponent Pokemon sampled from the belief head.
-- Leaf evaluation from the value head.
-- MCTS needs a battle simulator to step positions (local Showdown server or poke-env); that is
-  outside these networks.
+Stage 1 (implemented, `src/python/search.py`): a one-turn matrix search at every start-of-turn
+decision. Team preview and forced switches still sample from the networks.
+
+| Choice | Setting |
+|---|---|
+| Engine | Pokemon Showdown's simulator (`champions` mod) in Node worker processes, `src/node/sim_worker.js` (~620 doubles turns/s per process; a battle is copied in ~1.2 ms) |
+| Candidates | Top 8 joint actions per side from the policy heads: P(a) x P(b given a), slot b masked so the two slots can't switch to the same Pokemon or both Mega Evolve |
+| Hidden back Pokemon | Up to 4 worlds sampled from the belief head (revealed Pokemon always included) |
+| Hidden Stat Points | `heuristic_spread`: 32 in the nature's raised stat, 32 in Speed (base 80+) or HP, 2 in HP |
+| Chance | 3 random seeds per action pair (damage rolls, crits, accuracy, secondary effects) |
+| Evaluation | The position after the simulated turn is fed into a copy of the live poke-env battle and scored by the value head (a finished battle scores 1 / 0), so it is encoded exactly as in training |
+| Solving | Each world's payoff table is solved by regret matching; strategies are averaged over worlds and our joint action is sampled from the result |
+| Budget | 10 s per decision (`--search-time`); typical searches take 0.5-3 s with 8 workers |
+
+How a world is built: a fresh simulator battle with our exact team (from the team file) and the
+opponent's open team sheet, active Pokemon first, then HP, status (with counters), boosts, items,
+abilities, PP, Mega Evolution, volatile effects (Taunt, Encore, Substitute, Perish Song, ...), side
+conditions, weather, terrain and field effects are set to the observed values. Checked against 256
+live decisions on a local server: our HP, species / Mega forms, opponent HP % and usable moves all
+matched (0 mismatches).
+
+With a hand-written HP-difference evaluation in place of the value head, the search won 14 of 14
+best-of-3 sets (28 of 29 games) against a random-move player, versus 63% of games for the untrained
+model alone. With the untrained value head every position scores ~0.5, so real strength needs a
+trained checkpoint.
+
+Next stages: deeper search (decoupled PUCT MCTS, 2-3 turns), searching forced switches and team
+preview, and reusing simulator battles between turns.
 
 ## Dataset support (done, see DATASET.md)
 
@@ -143,6 +166,9 @@ Implementation notes:
 - Content tokens go through a LayerNorm before the (small-initialized) side / token-type embeddings
   are added; without it the embeddings drowned out the per-example content and the value heads
   could not learn.
+- The win-probability and belief heads are two-layer MLPs with a 128-unit hidden layer. (An
+  earlier version passed them through a single hidden unit by mistake, which kept those losses from
+  falling; `mlp()` now refuses hidden layers under 16 units.)
 - Team preview back labels with one known and one unknown Pokemon are trained on "x was one of the
   back two" (summed over every possible partner), following the partial-label rule.
 - Team preview conditional picks are scored for every possible earlier pick (6 x 6), so the losses

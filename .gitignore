@@ -1,3 +1,6 @@
 /data
 /showdown-server/
 /models/*.pt
+/logs/
+/runs/
+/models/*.onnx

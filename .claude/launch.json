@@ -6,6 +6,18 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["showdown-server/pokemon-showdown", "start", "--no-security", "8000"],
       "port": 8000
+    },
+    {
+      "name": "view-battle-model",
+      "runtimeExecutable": "src/python/.venv/Scripts/netron.exe",
+      "runtimeArgs": ["models/untrained_battle.onnx", "--port", "8081"],
+      "port": 8081
+    },
+    {
+      "name": "view-team-preview-model",
+      "runtimeExecutable": "src/python/.venv/Scripts/netron.exe",
+      "runtimeArgs": ["models/untrained_team_preview.onnx", "--port", "8082"],
+      "port": 8082
     }
   ]
 }

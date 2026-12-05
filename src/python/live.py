@@ -120,9 +120,18 @@ def team_preview_batch(model: LoadedModel, battle: DoubleBattle, ctx: BattleCont
 
 
 def battle_batch(model: LoadedModel, battle: DoubleBattle, ctx: BattleContext, ratings: dict, own_legal) -> dict:
+    return to_torch(battle_arrays_for(model, battle, ctx, ratings, own_legal))
+
+
+def battle_arrays_for(
+    model: LoadedModel, battle: DoubleBattle, ctx: BattleContext, ratings: dict, own_legal,
+    decision_type: str | None = None,
+) -> dict[str, np.ndarray]:
+    """One row of battle-network inputs as NumPy arrays (concatenate rows to batch positions).
+    `decision_type` defaults to what the battle's current request says."""
     encoder = Encoder(model.vocabs)
     shard = _battle_shard(encoder, _record(battle, ctx, ratings))
-    decision_type = "force_switch" if any(battle.force_switch) else "turn"
+    decision_type = decision_type or ("force_switch" if any(battle.force_switch) else "turn")
     opp_legal = [legal_mask_turn(battle, pos, ctx, own=False) for pos in (0, 1)]
     decision = {
         "state": embed_state(battle, ctx, decision_type),
@@ -132,7 +141,7 @@ def battle_batch(model: LoadedModel, battle: DoubleBattle, ctx: BattleContext, r
     row = encoder.decision(decision, 0)
     for name, (_, dtype) in DECISION_FIELDS.items():
         shard[f"decision_{name}"] = np.asarray(row[name])[None].astype(dtype)
-    return to_torch(battle_arrays(shard, np.array([0]), model.normalize, model.vocabs))
+    return battle_arrays(shard, np.array([0]), model.normalize, model.vocabs)
 
 
 # ---------------------------------------------------------------------------

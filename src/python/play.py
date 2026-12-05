@@ -33,6 +33,8 @@ from poke_env.player import DoubleBattleOrder, Player
 from poke_env.teambuilder import ConstantTeambuilder
 
 from checkpoint import LoadedModel, load_checkpoint
+from search import MatrixSearch, SearchConfig
+from simulator import SimPool
 from embed_state import BattleContext
 from live import (
     LiveBattle,
@@ -55,7 +57,8 @@ log = logging.getLogger("destiny_knot")
 
 
 class DestinyKnotPlayer(Player):
-    def __init__(self, model: LoadedModel, own_rating: float, seed: int | None = None, **kwargs):
+    def __init__(self, model: LoadedModel, own_rating: float, seed: int | None = None,
+                 search_config: SearchConfig | None = None, sim_workers: int = 0, **kwargs):  # fmt: skip
         super().__init__(**kwargs)
         self.model = model
         # opponent rating unknown in challenges; "format" rides along for the encoder
@@ -64,6 +67,11 @@ class DestinyKnotPlayer(Player):
         self.live: dict[str, LiveBattle] = {}
         team = kwargs.get("team")
         self.team_sets = ConstantTeambuilder(team).team if isinstance(team, str) else []
+        # Search (optional): Showdown simulator workers + one-turn matrix search
+        self.search: MatrixSearch | None = None
+        if search_config is not None and sim_workers > 0:
+            pool = SimPool(sim_workers)
+            self.search = MatrixSearch(model, pool, self.team_sets, kwargs.get("battle_format", ""), search_config, self.rng)
 
     def _fill_own_sets(self, battle: DoubleBattle):
         """Showdown's request doesn't include natures; take them (and anything else missing)
@@ -139,10 +147,11 @@ class DestinyKnotPlayer(Player):
         log.info("%s team preview: leads %s, back %s", battle.battle_tag, names[:2], names[2:])
         return "/team " + "".join(str(s) for s in live.selected)
 
-    def choose_move(self, battle: AbstractBattle):
+    async def choose_move(self, battle: AbstractBattle):
         assert isinstance(battle, DoubleBattle)
         try:
-            return self._choose_move(battle)
+            # On a worker thread, so the Showdown connection stays responsive while searching
+            return await asyncio.get_running_loop().run_in_executor(None, self._choose_move, battle)
         except Exception:
             log.exception("choosing failed in %s turn %s; playing a random legal move", battle.battle_tag, battle.turn)
             return self.choose_random_doubles_move(battle)
@@ -155,8 +164,15 @@ class DestinyKnotPlayer(Player):
         ctx = live.ctx
         masks, forced = request_legal_masks(battle, ctx)
         net = self.model.battle
+        batch = battle_batch(self.model, battle, ctx, self.ratings, masks)
+        if self.search is not None and not any(battle.force_switch) and forced == [None, None]:
+            try:
+                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings)
+                log.info("%s turn %s: search -> %s %s", battle.battle_tag, battle.turn, (a, b), summary)
+                return DoubleBattleOrder(option_order(battle, ctx, 0, a), option_order(battle, ctx, 1, b))
+            except Exception:
+                log.warning("search failed in %s turn %s; sampling from the model", battle.battle_tag, battle.turn, exc_info=True)
         with torch.no_grad():
-            batch = battle_batch(self.model, battle, ctx, self.ratings, masks)
             out = net(batch)
             a, probs_a = sample(out["policy"][0, 0], masks[0], self.rng)
             # Slot b can't switch to the same Pokemon or Mega Evolve as well
@@ -204,17 +220,23 @@ def main():
     parser.add_argument("--server", choices=["local", "showdown"], default="local")
     parser.add_argument("--team", type=Path, required=True, help="team file (Showdown export or packed)")
     parser.add_argument("--opponents", nargs="+", required=True, help="usernames allowed to challenge the bot")
-    parser.add_argument("--checkpoint", type=Path, default=REPO / "models" / "untrained.pt")
+    parser.add_argument("--checkpoint", type=Path, default=REPO / "models" / "destiny_knot.pt",
+                        help="model checkpoint (models/untrained.pt for pipeline tests)")
     parser.add_argument("--username", default=DEFAULT_USERNAME)
     parser.add_argument("--format", default=DEFAULT_FORMAT)
     parser.add_argument("--rating", type=float, default=1600.0, help="own rating fed to the models")
     parser.add_argument("--games", type=int, default=None, help="stop after this many accepted challenges")
     parser.add_argument("--allow-untrained", action="store_true", help="allow an untrained model on the official server")
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--no-search", action="store_true", help="play from the model alone (no simulator search)")
+    parser.add_argument("--search-time", type=float, default=SearchConfig.time_budget, help="seconds of search per turn")
+    parser.add_argument("--sim-workers", type=int, default=8, help="Showdown simulator processes for the search")
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
 
+    if not args.checkpoint.exists():
+        raise SystemExit(f"No checkpoint at {args.checkpoint}: train one with train.py, or pass --checkpoint")
     model = load_checkpoint(args.checkpoint)
     if not model.trained:
         log.warning("Checkpoint %s is UNTRAINED: moves are close to random (pipeline testing only)", args.checkpoint)
@@ -230,6 +252,8 @@ def main():
         model,
         args.rating,
         seed=args.seed,
+        search_config=None if args.no_search else SearchConfig(time_budget=args.search_time),
+        sim_workers=0 if args.no_search else args.sim_workers,
         account_configuration=AccountConfiguration(args.username, password),
         battle_format=args.format,
         team=args.team.read_text(encoding="utf-8"),

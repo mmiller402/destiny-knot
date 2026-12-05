@@ -37,7 +37,11 @@ class ModelConfig:
 
 
 def mlp(in_dim: int, out_dim: int, hidden: int | None = None) -> nn.Sequential:
+    """Linear -> GELU -> Linear. The hidden layer defaults to the output size, so a head with a
+    1-number output must pass `hidden` explicitly (otherwise it squeezes through one unit)."""
     hidden = hidden or out_dim
+    if hidden < 16:
+        raise ValueError(f"mlp hidden layer of {hidden} units is a bottleneck; pass hidden= explicitly")
     return nn.Sequential(nn.Linear(in_dim, hidden), nn.GELU(), nn.Linear(hidden, out_dim))
 
 
@@ -118,7 +122,9 @@ class EntityEncoders(nn.Module):
         self.field_pool = AttentionPool(d)
         self.side_pool = AttentionPool(d)
         self.decision_types = nn.Embedding(len(vocabs["decision_types"]), i)
-        self.field = mlp(d + 1 + d + 1 + d + 1 + i + 4, d)  # weather, terrain, field effects, turn, type, ratings
+        self.formats = nn.Embedding(len(vocabs["formats"]), i)  # regulation (Reg M-A / M-B / M-C)
+        # weather, terrain, field effects, turn, decision type, ratings, regulation
+        self.field = mlp(d + 1 + d + 1 + d + 1 + i + 4 + i, d)
         self.side = mlp(d + 1, d)  # side conditions + Mega used
 
     # -- team sheets ---------------------------------------------------------------------
@@ -237,6 +243,7 @@ class EntityEncoders(nn.Module):
                     self.decision_types(b["type"]),
                     b["rating"],
                     b["rating_known"],
+                    self.formats(b["format"]),
                 ],
                 dim=-1,
             )
@@ -303,7 +310,7 @@ class TeamPreviewNet(nn.Module):
         d = cfg.d_model
         self.encoders = encoders
         self.summary = nn.Parameter(torch.randn(d) * 0.02)
-        self.context = mlp(4, d)  # ratings + known flags
+        self.context = mlp(4 + cfg.id_dim, d)  # ratings + known flags + regulation
         self.side_emb = _small_embedding(2, d)
         self.token_norm = nn.LayerNorm(d)  # content tokens are normalized before embeddings are added
         self.trunk = Trunk(cfg)
@@ -319,14 +326,15 @@ class TeamPreviewNet(nn.Module):
             )
             for _ in range(2)
         )
-        self.value = mlp(d, 1)
+        self.value = mlp(d, 1, d)  # 128 -> 128 -> 1
 
     def encode(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (summary [B,d], Pokemon outputs [B,2,6,d])."""
         sheet, _, _ = self.encoders.sheets(b)
         B = sheet.shape[0]
         mons = self.token_norm(sheet) + self.side_emb.weight[None, :, None, :]
-        context = self.token_norm(self.context(torch.cat([b["rating"], b["rating_known"]], dim=-1)))
+        regulation = self.encoders.formats(b["format"])
+        context = self.token_norm(self.context(torch.cat([b["rating"], b["rating_known"], regulation], dim=-1)))
         tokens = torch.cat([self.summary.expand(B, 1, -1), context.unsqueeze(1), mons.reshape(B, 12, -1)], dim=1)
         padding = torch.cat(
             [torch.zeros(B, 2, dtype=torch.bool, device=sheet.device), (b["sheet_present"] == 0).reshape(B, 12)], dim=1
@@ -422,8 +430,8 @@ class BattleNet(nn.Module):
         self.token_norm = nn.LayerNorm(d)  # content tokens are normalized before embeddings are added
         self.trunk = Trunk(cfg)
         self.policy = nn.ModuleList([PolicyHead(d), PolicyHead(d)])  # POV player, opponent
-        self.value = mlp(d, 1)
-        self.belief = mlp(2 * d, 1)
+        self.value = mlp(d, 1, d)  # 128 -> 128 -> 1
+        self.belief = mlp(2 * d, 1, d)  # 256 -> 128 -> 1
 
     def encode(self, b: dict):
         enc = self.encoders

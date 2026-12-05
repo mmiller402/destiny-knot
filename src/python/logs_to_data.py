@@ -20,8 +20,11 @@ so it never contains information revealed by that decision.
 
 import asyncio
 import json
+import os
 import re
-import traceback
+import time
+from concurrent.futures import ProcessPoolExecutor
+from itertools import islice
 from pathlib import Path
 from threading import Thread
 from typing import NamedTuple
@@ -43,6 +46,7 @@ from embed_state import (
 
 _READER_LOOP: asyncio.AbstractEventLoop | None = None
 REPLAYS_DIR = Path(__file__).resolve().parents[2] / "data" / "replays"
+LINES_PER_BATCH = 1024  # replay lines handed to the worker pool at a time
 
 
 class Side(NamedTuple):
@@ -497,40 +501,54 @@ def replay_files(formats: list[str] | None = None) -> list[Path]:
     return files
 
 
-def main(out_dir: Path, num_replays: int | None = None, formats: list[str] | None = None):
+def convert_replay(line: str) -> tuple[str, object]:
+    """Converts one replay line from both players' sides (runs in a worker process).
+    Returns ("ok", [record, record]), ("skipped", None) or ("error", message). Both sides are
+    converted before either is returned, so a replay is fully in the dataset or not at all."""
+    replay = json.loads(line)
+    tag, log = replay["id"], replay["log"]
+    if not team_sheets_have_natures(log):
+        return "skipped", None
+    try:
+        return "ok", [process_log(tag, log, role) for role in ("p1", "p2")]
+    except SkippedReplay:
+        return "skipped", None
+    except Exception as e:
+        return "error", f"{tag}: {type(e).__name__}: {e}"
+
+
+def main(out_dir: Path, num_replays: int | None = None, formats: list[str] | None = None, workers: int | None = None):
     """Converts scraped replays into a sharded NumPy dataset in `out_dir` (must not already
     hold shards): one record per player per replay, then the normalization stats. Reads every
-    file in data/replays/ (or only `formats`). Stops after `num_replays` converted replays if
+    file in data/replays/ (or only `formats`), converting in `workers` processes (default: one
+    per CPU thread) and writing in file order. Stops after `num_replays` converted replays if
     given; skipped replays don't count."""
-    _init_worker_loop()
+    workers = workers or os.cpu_count() or 1
     writer = ShardWriter(out_dir)
     written = skipped = num_errors = 0
-    for path in replay_files(formats):
-        print(f"Converting {path.name}")
-        with open(path, "r", encoding="utf-8") as replays:
-            for line in replays:
-                if num_replays is not None and written >= num_replays:
-                    break
-                replay = json.loads(line)
-                tag, log = replay["id"], replay["log"]
-                if not team_sheets_have_natures(log):
-                    skipped += 1
-                    continue
-                try:
-                    # Both sides are converted before either is written, so a replay is either
-                    # fully in the dataset (both records) or not at all
-                    records = [process_log(tag, log, role) for role in ("p1", "p2")]
-                except SkippedReplay:
-                    skipped += 1
-                    continue
-                except Exception as e:
-                    num_errors += 1
-                    print(f"{tag}: {type(e).__name__}: {e}")
-                    traceback.print_exc(limit=2)
-                    continue
-                for record in records:
-                    writer.add(record)
-                written += 1
+    started = time.time()
+    with ProcessPoolExecutor(workers, initializer=_init_worker_loop) as pool:
+        for path in replay_files(formats):
+            print(f"Converting {path.name} with {workers} workers", flush=True)
+            with open(path, "r", encoding="utf-8") as replays:
+                while num_replays is None or written < num_replays:
+                    lines = list(islice(replays, LINES_PER_BATCH))
+                    if not lines:
+                        break
+                    for status, payload in pool.map(convert_replay, lines, chunksize=8):
+                        if num_replays is not None and written >= num_replays:
+                            break
+                        if status == "ok":
+                            for record in payload:
+                                writer.add(record)
+                            written += 1
+                        elif status == "skipped":
+                            skipped += 1
+                        else:
+                            num_errors += 1
+                            print(payload, flush=True)
+                    minutes = (time.time() - started) / 60
+                    print(f"  {written} replays written, {skipped} skipped, {num_errors} errors ({minutes:.1f} min)", flush=True)
     writer.close()
     compute_stats(out_dir)
     print(
@@ -546,5 +564,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[2] / "data" / "dataset")
     parser.add_argument("--limit", type=int, default=None, help="stop after this many replays")
     parser.add_argument("--formats", nargs="+", default=None, help="only these formats (default: all files)")
+    parser.add_argument("--workers", type=int, default=None, help="conversion processes (default: CPU threads)")
     args = parser.parse_args()
-    main(args.out, args.limit, args.formats)
+    main(args.out, args.limit, args.formats, args.workers)
