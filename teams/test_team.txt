@@ -1,0 +1,53 @@
+Basculegion @ Mystic Water
+Ability: Adaptability
+EVs: 4 HP / 10 Atk / 23 Def / 14 SpD / 15 Spe
+Adamant Nature
+- Wave Crash
+- Last Respects
+- Protect
+- Aqua Jet
+
+Charizard @ Charizardite Y
+Ability: Blaze
+EVs: 32 HP / 25 Def / 8 SpA / 1 Spe
+Timid Nature
+- Heat Wave
+- Ancient Power
+- Weather Ball
+- Protect
+
+Garchomp @ Life Orb
+Ability: Rough Skin
+EVs: 31 Atk / 3 Def / 32 Spe
+Jolly Nature
+- Earthquake
+- Dragon Claw
+- Rock Tomb
+- Protect
+
+Whimsicott @ Focus Sash
+Ability: Prankster
+EVs: 1 HP / 1 Def / 32 SpA / 32 Spe
+Timid Nature
+- Protect
+- Tailwind
+- Moonblast
+- Encore
+
+Floette-Eternal @ Floettite
+Ability: Flower Veil
+EVs: 16 HP / 13 Def / 15 SpA / 22 Spe
+Modest Nature
+- Dazzling Gleam
+- Light of Ruin
+- Moonblast
+- Protect
+
+Kingambit @ Occa Berry
+Ability: Defiant
+EVs: 8 HP / 20 Atk / 1 Def / 5 SpD / 32 Spe
+Adamant Nature
+- Sucker Punch
+- Iron Head
+- Kowtow Cleave
+- Low Kick
