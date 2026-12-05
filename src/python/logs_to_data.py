@@ -1,8 +1,9 @@
 """
 Replay-to-data converter for Destiny Knot.
 
-Replays Pokemon Showdown battle logs from one player's point of view (POV) and
-writes one JSON record per battle:
+Replays Pokemon Showdown battle logs from one player's point of view (POV), builds
+one record per battle, and writes the records to the sharded NumPy dataset
+(see dataset.py). In memory, a record looks like:
 
 {
   "battle_id", "pov", "ratings": {"self", "opponent"},
@@ -28,6 +29,7 @@ from poke_env.data import to_id_str
 from poke_env.player import Player
 from poke_env.ps_client import AccountConfiguration
 
+from dataset import ShardWriter
 from embed_state import (
     BattleContext,
     embed_state,
@@ -441,17 +443,17 @@ def team_sheets_have_natures(log: str) -> bool:
     )
 
 
-def main(num_records: int = 100, role: str = "p1"):
-    """Converts replays until `num_records` records are written (skipped replays don't count)."""
-    data_path = Path(__file__).resolve().parents[2] / "data"
-    replay_path = data_path / "replay_data.json"
-    save_path = data_path / "test_embed_states.json"
+def main(out_dir: Path, num_records: int | None = None, role: str = "p1"):
+    """Converts replays into a sharded NumPy dataset in `out_dir` (must not already hold
+    shards). Stops after `num_records` battles if given; skipped replays don't count."""
+    replay_path = Path(__file__).resolve().parents[2] / "data" / "replay_data.json"
 
     _init_worker_loop()
+    writer = ShardWriter(out_dir)
     written = skipped = num_errors = 0
-    with open(replay_path, "r", encoding="utf-8") as replays, open(save_path, "w", encoding="utf-8") as out:
+    with open(replay_path, "r", encoding="utf-8") as replays:
         for line in replays:
-            if written >= num_records:
+            if num_records is not None and written >= num_records:
                 break
             replay = json.loads(line)
             tag, log = replay["id"], replay["log"]
@@ -459,8 +461,7 @@ def main(num_records: int = 100, role: str = "p1"):
                 skipped += 1
                 continue
             try:
-                record = process_log(tag, log, role)
-                print(json.dumps(record), file=out)
+                writer.add(process_log(tag, log, role))
                 written += 1
             except SkippedReplay:
                 skipped += 1
@@ -468,10 +469,15 @@ def main(num_records: int = 100, role: str = "p1"):
                 num_errors += 1
                 print(f"{tag}: {type(e).__name__}: {e}")
                 traceback.print_exc(limit=2)
-    print(f"Wrote {written} records, skipped {skipped} replays, {num_errors} errors")
+    writer.close()
+    print(f"Wrote {written} battles in {writer.shard_index} shards to {out_dir}, skipped {skipped} replays, {num_errors} errors")
 
 
 if __name__ == "__main__":
-    import sys
+    import argparse
 
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 100)
+    parser = argparse.ArgumentParser(description="Convert replays into the sharded NumPy dataset")
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[2] / "data" / "dataset")
+    parser.add_argument("--limit", type=int, default=None, help="stop after this many battles")
+    args = parser.parse_args()
+    main(args.out, args.limit)

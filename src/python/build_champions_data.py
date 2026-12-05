@@ -1,14 +1,19 @@
 """
-Builds src/python/game_data/champions_move_overrides.json from Pokemon Showdown's
-Champions mod (data/mods/champions/moves.ts).
+Builds game data files from Pokemon Showdown's source:
+- src/python/game_data/champions_move_overrides.json from the Champions mod
+  (data/mods/champions/moves.ts)
+- src/python/game_data/showdown_ids.json: every item and ability ID in Showdown's data
+  (data/items.ts, data/abilities.ts), used for the dataset's ID codes (poke-env has no
+  item/ability lists)
 
 poke-env ships standard Gen 9 move data; the Champions format changes some moves
 (base power, PP, accuracy, flags, secondary effects, ...). This script keeps only the
 data fields of each override (functions are code, not data) so embed_state.py can
 apply them on top of poke-env's table.
 
-Usage: python build_champions_data.py [path/to/moves.ts]
-(downloads the file from Showdown's GitHub when no path is given)
+Usage: python build_champions_data.py [showdown_dir]
+showdown_dir holds items.ts, abilities.ts and champions/moves.ts; the files are
+downloaded from Showdown's GitHub when no directory is given.
 """
 
 import json
@@ -17,8 +22,12 @@ import sys
 import urllib.request
 from pathlib import Path
 
-SOURCE_URL = "https://raw.githubusercontent.com/smogon/pokemon-showdown/master/data/mods/champions/moves.ts"
-OUT_PATH = Path(__file__).resolve().parent / "game_data" / "champions_move_overrides.json"
+SHOWDOWN_DATA_URL = "https://raw.githubusercontent.com/smogon/pokemon-showdown/master/data/"
+SOURCES = {"moves": "mods/champions/moves.ts", "items": "items.ts", "abilities": "abilities.ts"}
+LOCAL_NAMES = {"moves": "champions/moves.ts", "items": "items.ts", "abilities": "abilities.ts"}
+GAME_DATA = Path(__file__).resolve().parent / "game_data"
+OUT_PATH = GAME_DATA / "champions_move_overrides.json"
+IDS_PATH = GAME_DATA / "showdown_ids.json"
 
 UNDEFINED = object()  # 'key: undefined' means "remove this field from the base move"
 
@@ -165,16 +174,27 @@ def parse_overrides(ts_text: str) -> dict:
     return overrides
 
 
+def _read_source(name: str, local_dir: Path | None) -> str:
+    if local_dir is not None:
+        return (local_dir / LOCAL_NAMES[name]).read_text(encoding="utf-8")
+    with urllib.request.urlopen(SHOWDOWN_DATA_URL + SOURCES[name]) as response:
+        return response.read().decode("utf-8")
+
+
+def table_ids(ts_text: str) -> list[str]:
+    """Top-level keys of a Showdown data table (one per item / ability)."""
+    return sorted(set(re.findall(r"^\t(\w+): \{", ts_text, re.M)))
+
+
 def main():
-    if len(sys.argv) > 1:
-        text = Path(sys.argv[1]).read_text(encoding="utf-8")
-    else:
-        with urllib.request.urlopen(SOURCE_URL) as response:
-            text = response.read().decode("utf-8")
-    overrides = parse_overrides(text)
-    OUT_PATH.parent.mkdir(exist_ok=True)
+    local_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    GAME_DATA.mkdir(exist_ok=True)
+    overrides = parse_overrides(_read_source("moves", local_dir))
     OUT_PATH.write_text(json.dumps(overrides, indent=1, sort_keys=True), encoding="utf-8")
     print(f"Wrote {len(overrides)} move overrides to {OUT_PATH}")
+    ids = {name: table_ids(_read_source(name, local_dir)) for name in ("items", "abilities")}
+    IDS_PATH.write_text(json.dumps(ids, indent=1), encoding="utf-8")
+    print(f"Wrote {len(ids['items'])} item and {len(ids['abilities'])} ability IDs to {IDS_PATH}")
 
 
 if __name__ == "__main__":
