@@ -4,20 +4,41 @@
     {
       "name": "showdown-local",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["showdown-server/pokemon-showdown", "start", "--no-security", "8000"],
+      "runtimeArgs": [
+        "showdown-server/pokemon-showdown",
+        "start",
+        "--no-security",
+        "8000"
+      ],
       "port": 8000
     },
     {
       "name": "view-battle-model",
       "runtimeExecutable": "src/python/.venv/Scripts/netron.exe",
-      "runtimeArgs": ["models/untrained_battle.onnx", "--port", "8081"],
+      "runtimeArgs": [
+        "models/untrained_battle.onnx",
+        "--port",
+        "8081"
+      ],
       "port": 8081
     },
     {
       "name": "view-team-preview-model",
       "runtimeExecutable": "src/python/.venv/Scripts/netron.exe",
-      "runtimeArgs": ["models/untrained_team_preview.onnx", "--port", "8082"],
+      "runtimeArgs": [
+        "models/untrained_team_preview.onnx",
+        "--port",
+        "8082"
+      ],
       "port": 8082
+    },
+    {
+      "name": "reasoning-server",
+      "runtimeExecutable": "src/python/.venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "src/python/reasoning_server.py"
+      ],
+      "port": 8765
     }
   ]
 }

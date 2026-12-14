@@ -60,7 +60,15 @@ function addVolatiles(battle, pokemon, spec, foes) {
 	if (spec.last_move) {
 		pokemon.lastMove = battle.dex.getActiveMove(spec.last_move);
 		if (['choiceband', 'choicescarf', 'choicespecs'].includes(pokemon.item)) {
-			pokemon.addVolatile('choicelock');
+			// choicelock's onStart reads the move being used (battle.activeMove), which is null
+			// outside a move: set it to the last move while the lock is added
+			const active = battle.activeMove;
+			battle.activeMove = pokemon.lastMove;
+			try {
+				pokemon.addVolatile('choicelock');
+			} finally {
+				battle.activeMove = active;
+			}
 			if (pokemon.volatiles.choicelock) pokemon.volatiles.choicelock.move = spec.last_move;
 		}
 	}

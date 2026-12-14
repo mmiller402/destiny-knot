@@ -71,9 +71,23 @@ team works.
 
 At the start of each turn, and when it has to replace a fainted Pokemon, the bot **searches** in
 Pokemon Showdown's own simulator, trying its top candidate moves against the opponent's likely
-replies for one turn (several random seeds, several guesses of the opponent's unrevealed Pokemon),
-scoring the results with the model and solving the resulting payoff table; it then samples its move
-from the solved strategy (see MODELS.md, "Search"). This usually takes 0.5-3 s.
+replies for one turn (several random seeds, several guesses of the opponent's unrevealed Pokemon
+and of their hidden Stat Points), scoring the results with the model and solving the resulting
+payoff table; it then samples its move from the solved strategy (see MODELS.md, "Search"). This
+usually takes 1-3 s.
+
+The opponent's Stat Points are guessed from the spreads used on the Showdown ladder. Build that
+table once, and again each month or when the regulation changes (without it, the bot falls back to
+a fixed formula and logs a warning):
+
+```bash
+cd src/python
+python fetch_spreads.py          # Smogon usage stats -> data/spreads/<format>.json
+```
+
+Options: `--format` (default Reg M-C Bo3), `--cutoff` (rating, default 1630), `--months` (newest
+months combined, default 2), `--min-count` (teams needed per species and nature, default 200),
+`--coverage` (share of usage the kept spreads cover, default 0.9).
 
 The simulator copy in `showdown-server/` must be built (`node build`) even when playing on the
 official server. Other search options: `--search-time` (seconds per decision, default 10),
@@ -115,22 +129,106 @@ An untrained checkpoint is refused on the official server unless `--allow-untrai
 Other options: `--checkpoint`, `--games N`, `--rating` (own rating fed to the models, default 1600),
 `--seed`, `--log-level`.
 
+### Decision log
+
+Every decision is written to `logs/play/decisions.jsonl` (`--log-dir` to change, `--no-decision-log`
+to turn off), and every finished battle's replay to `logs/play/replays/` (an HTML file that opens in
+a browser). Each move records the position, how it was chosen (search, or the network alone and
+why), and for a search everything it looked at: per world the opponent's assumed back Pokemon and
+Stat Points, both sides' candidate actions with the network's priors, the payoff table (our win
+chance after one turn), each simulated turn's win chance and HP changes, and the solved strategy,
+then the final mix the move was sampled from.
+Choices Showdown rejects (e.g. a move blocked by Imprison, which it only reveals when tried) are
+recorded too. To read it:
+
+```bash
+python show_decisions.py ../../logs/play                          # one line per decision
+python show_decisions.py ../../logs/play --battle 1234 --turn 7   # one turn in full
+python show_decisions.py ../../logs/play --battle 1234 --full     # a whole battle in full
+```
+
+### Reasoning panel (inside Showdown)
+
+A panel that shows the bot's reasoning on Showdown itself:
+- the estimated win % by turn;
+- the move it chose and how;
+- the final mix;
+- per world, the opponent's assumed Pokemon and Stat Points, and the payoff table as a heatmap
+  (our candidates down, theirs across, coloured by win % after the turn, with each candidate's
+  network % and how often the bot plays it). Clicking a cell lists that pair's simulated turns:
+  each one's win % and every Pokemon whose HP changed.
+
+Live, it shows the bot's latest decision. After a game, or in a replay, it follows the turn on
+screen as you step through it (Showdown's own turn buttons, or click a point on the win % chart in
+replays).
+
+1. Start the server that reads the decision logs (from `src/python`; it reads every
+   `decisions.jsonl` under `logs/`, or pass `--logs <folder>`):
+
+   ```bash
+   python reasoning_server.py
+   ```
+
+2. Install [Tampermonkey](https://www.tampermonkey.net/) in your browser, then add
+   `src/userscript/destiny-knot-reasoning.user.js` as a new script (Dashboard > Utilities > Import
+   from file, or paste it into a new script). It runs on play.pokemonshowdown.com, `*.psim.us`
+   (the local server's client) and replay.pokemonshowdown.com. When Tampermonkey first asks
+   whether the script may connect to 127.0.0.1, allow it.
+3. Click the **DK** tab on the right edge of the page to turn the panel on or off. It's off at
+   first and remembered per site; while off it requests nothing. Turn it off before playing the
+   bot yourself. Drag the panel by its title bar and resize it from the corner.
+
+The bot's saved replays, with the same panel, are listed at http://127.0.0.1:8765 (no userscript
+needed there).
+
+Privacy: the server listens on 127.0.0.1 only, so nothing outside this computer can reach it, and
+browsers only let Showdown's own pages read it. Nothing is posted to Showdown, so other players and
+spectators never see the panel. Logs with the per-turn detail take roughly 0.3 MB per game.
+
 ## Comparing bot settings (arena)
 
 `src/python/arena.py` plays two configurations against each other in best-of-3 sets on the local
 server (start it first, as above) and reports set and game records from side A's point of view:
 
+Real tournament teams (with their Stat Points) for the arena, or for the bot itself:
+
 ```bash
 cd src/python
-python arena.py --a matrix --b none --sets 20
-python arena.py --a matrix --b matrix --a-time 10 --b-time 3 --teams ../../teams/test_team.txt ../../teams/other.txt
+python fetch_teams.py                          # MetaVGC, Reg M-C, top 8 -> data/teams/metavgc-m-c/
+python fetch_teams.py --source vgcmulticalc    # VGC Multi Calc -> data/teams/vgcmulticalc-m-c/
+```
+
+- `metavgc` (default): MetaVGC's team database, mostly Limitless online tournaments (the full team
+  lists players submitted, Stat Points included); `--max-placement` (default 8) sets the worst
+  placement kept. Each Pokemon's ability is MetaVGC's `ability` field (the one the player chose;
+  its `baseAbility` is just the species' default). Reading all ~31,500 Reg M-C teams takes 5-15
+  minutes (one request per second).
+- `vgcmulticalc`: the few VGC Multi Calc / VGCPastes teams published with their Stat Points.
+- Only teams with Stat Points on all six Pokemon are kept; duplicates are dropped and every team is
+  checked with Showdown's team validator (`src/node/validate_teams.js`). Many MetaVGC sets holding
+  a Mega Stone list the Mega's ability (Salamence with Aerilate), which the validator accepts but
+  would give the Pokemon that ability before Mega Evolving; those get the ability their species
+  most often has in the downloaded teams (Salamence: Intimidate). `--regulation` and
+  `--format` for another regulation. Each folder's `index.json` lists every team's event,
+  placement and source page.
+
+```bash
+python arena.py --a matrix --b none --sets 20 --teams ../../data/teams/metavgc-m-c
+python arena.py --a matrix --b matrix --b-spreads formula --sets 40 --teams ../../data/teams/metavgc-m-c
+python arena.py --a matrix --b matrix --a-time 10 --b-time 3 --teams ../../teams/test_team.txt
 ```
 
 - `--a` / `--b`: each side searches (`matrix`) or plays from the model alone (`none`); `--a-checkpoint` /
-  `--b-checkpoint` to compare models; `--search-time` (or `--a-time` / `--b-time`).
-- `--teams`: one file for mirror matches, or two to swap teams between the sides every set.
+  `--b-checkpoint` to compare models; `--search-time` (or `--a-time` / `--b-time`);
+  `--a-spreads` / `--b-spreads`: guess the opponent's Stat Points from the ladder table (`table`,
+  default) or the old fixed formula (`formula`).
+- `--teams`: team files and/or folders of them. Sets are played in pairs: each pair draws two
+  different teams and the sides swap them for the second set, so neither configuration keeps the
+  better team (use an even `--sets`). One team file gives mirror matches.
 - Each side runs in its own process with `--workers` simulator processes (default 4).
-- A set takes about 3-5 minutes at 10 s per decision.
+- A set takes about 1-5 minutes at 10 s per decision.
+- Decision logs and replays go to `logs/arena/<date-time>/a` and `/b` (`--log-dir`,
+  `--no-decision-log`); read them with `show_decisions.py` as above (a run's folder shows both sides).
 
 ## Viewing the networks
 

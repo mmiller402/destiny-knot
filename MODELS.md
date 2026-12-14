@@ -127,14 +127,14 @@ solved for a mixed strategy.
 |---|---|
 | Engine | Pokemon Showdown's simulator (`champions` mod) in Node worker processes, `src/node/sim_worker.js` (~620 doubles turns/s per process; a battle is copied in ~1.2 ms) |
 | Hidden back Pokemon | Up to 4 worlds sampled from the belief head (revealed Pokemon always included) |
-| Hidden Stat Points | `heuristic_spread`: 32 in the nature's raised stat, 32 in Speed (base 80+) or HP, 2 in HP |
+| Hidden Stat Points | Sampled independently for every opponent Pokemon in every world, in proportion to usage, from the ladder's spreads for its species (its Mega form when it holds the stone) and nature: `data/spreads/<format>.json`, built by `fetch_spreads.py` from Smogon's usage statistics (Reg M-C Bo3, 1630+ rating, newest 2 months; pairs seen on 200+ teams; the most used spreads covering 90% of each pair's usage). Rarer pairs use `heuristic_spread`: 32 in the nature's raised stat, 32 in Speed (base 80+) or HP, 2 in the first of HP / Defense / Special Defense not maxed. When any spread is sampled, the back-line samples are repeated to always make 4 worlds |
 | Legal options | Read from the simulator's own request for each side (`side_options`): usable moves and their targets, Mega Evolution, switches unless trapped, replacements. Ours are also checked against the live request |
 | Candidates | Top 8 joint actions per side from the policy heads: P(a) x P(b given a) over the top 6 slot-a options; slot b can't switch to the same Pokemon, Mega Evolve as well, or pass when both slots must be replaced and a Pokemon is left |
 | Evaluation | A simulated position is fed into a copy of the live poke-env battle (`after_turn`) and encoded exactly as in training; the value head scores it (a finished battle scores 1 / 0). Positions are evaluated in batches; slot b's policy reuses the trunk encoding from the first pass |
 | Chance | 3 random seeds per action pair (damage rolls, crits, accuracy, secondary effects) |
 | Solving | Each world's payoff table is solved by regret matching (2,000 iterations); the opponent's candidates the simulator rejects in a world are dropped from its table |
 | Choosing | Strategies are summed by joint action over worlds, and our joint action is sampled from the result |
-| Budget | At most 10 s per decision (`--search-time`); usually 0.5-3 s, since it stops when every world's table is done |
+| Budget | At most 10 s per decision (`--search-time`); usually 1-3 s, since it stops when every world's table is done |
 
 Simulator details: a seed the simulator can't play (a crash) is left out of its cell. The built
 battle starts with an empty log, and every copy gets a fresh one (Showdown's `Battle.fromJSON` reuses the snapshot's log array; without this, copies
@@ -164,10 +164,17 @@ one tree per simulator worker). Against the matrix search (after the fix, same s
 so the matrix search was kept. The teams decided almost every set (the side with
 `teams/test_team.txt` won 19 of 20), so this run could not separate the two.
 
+Opponent Stat Points from the ladder spread table vs the old fixed formula (both matrix search,
+10 s, 40 best-of-3 sets on 3,639 MetaVGC Reg M-C teams, each pair of teams swapped between the
+sides, after the Choice-lock fix): the table lost 15-25 in sets and 46-57 in games (table 45%, 95%
+interval 35-54%). Not a significant difference either way; the table is still the default.
+
 Comparing settings: `src/python/arena.py` plays two configurations against each other in
 best-of-3 sets on the local server (see README).
 
-Not searched yet: team preview.
+Not searched yet: team preview. Not used yet for the opponent's Stat Points: exact spreads of
+published teams that match the opponent's team sheet, and narrowing the spreads down during a battle
+(turn order, damage dealt and taken).
 
 ## Dataset support (done, see DATASET.md)
 
@@ -186,9 +193,16 @@ Not searched yet: team preview.
 | `src/python/models.py` | `ModelConfig`, `EntityEncoders`, `TeamPreviewNet`, `BattleNet`, `build_models` |
 | `src/python/losses.py` | `battle_losses`, `team_preview_losses`, `total` |
 | `src/python/search.py` | `SearchConfig`, `MatrixSearch`; worlds (`sample_worlds`, `build_world`), options from simulator requests (`side_options`), the batched `Evaluator`, `after_turn` |
+| `src/python/spreads.py` | `SpreadTable` (the opponent spread table and sampling), `heuristic_spread` |
+| `src/python/fetch_spreads.py` | Builds `data/spreads/<format>.json` from Smogon's monthly usage statistics |
 | `src/python/simulator.py` | `SimPool` / `SimWorker`: the Node simulator processes |
 | `src/node/sim_worker.js` | Showdown simulator behind a JSON-lines protocol: `build`, `step`, `drop` |
 | `src/python/arena.py` | Plays two bot configurations against each other on the local server |
+| `src/python/decision_log.py` | `DecisionLog`: one JSON line per decision (position, how it was chosen, the search's worlds, candidates, payoff tables and strategies), with options as readable labels |
+| `src/python/show_decisions.py` | Prints decision logs, one line per decision or a turn in full |
+| `src/python/reasoning_server.py` | Serves decision logs and saved replays to the reasoning panel, on 127.0.0.1 only |
+| `src/userscript/destiny-knot-reasoning.user.js` | The reasoning panel (Tampermonkey userscript, also served on the local replay pages): win % chart, final mix, per-world payoff heatmap with per-cell simulated turns |
+| `src/python/fetch_teams.py` | Downloads tournament teams with Stat Points (MetaVGC or VGC Multi Calc) into `data/teams/<source>-<regulation>/`, validated by `src/node/validate_teams.js` |
 
 Implementation notes:
 - Content tokens go through a LayerNorm before the (small-initialized) side / token-type embeddings

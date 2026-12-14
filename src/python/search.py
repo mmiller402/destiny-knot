@@ -7,9 +7,10 @@ opponent's is played for one turn with several random seeds; each resulting posi
 the value head, and the payoff table is solved for a mixed strategy (regret matching).
 
 Pieces:
-- Worlds: the opponent's unrevealed back Pokemon are sampled from the belief head; their hidden
-  Stat Points use a heuristic spread (`heuristic_spread`). Each world is built in the simulator from
-  the observed state.
+- Worlds: the opponent's unrevealed back Pokemon are sampled from the belief head, and every
+  opponent Pokemon's hidden Stat Points are sampled from the ladder's spreads for its species and
+  nature (spreads.py; `heuristic_spread` when there's too little data). Each world is built in the
+  simulator from the observed state.
 - Options: each side's legal options at a simulator position come from the simulator's own
   request (`side_options`), so both sides only ever play legal choices.
 - Evaluation: a simulated position is fed into a copy of the live poke-env battle (`after_turn`)
@@ -46,6 +47,7 @@ from embed_state import (
 from live import battle_arrays_for, forget_inactive, match_nickname, track_line
 from model_data import concat, to_torch
 from simulator import SimPool, SimulatorError
+from spreads import SpreadTable, heuristic_spread
 
 log = logging.getLogger("destiny_knot.search")
 
@@ -75,26 +77,12 @@ class SearchConfig:
     worlds: int = 4  # samples of the opponent's unrevealed Pokemon
     seeds: int = 3  # random seeds per action pair
     solver_iterations: int = 2000  # regret-matching iterations
+    opponent_spreads: str = "table"  # "table" (ladder spreads, spreads.py) or "formula" (heuristic_spread only)
 
 
 # ---------------------------------------------------------------------------
 # Hidden information
 # ---------------------------------------------------------------------------
-
-
-def heuristic_spread(sheet: dict) -> dict[str, int]:
-    """Assumed Stat Points for an opponent Pokemon (66 total, max 32 per stat): 32 in the stat its
-    nature raises (the higher attacking stat for a neutral nature), 32 in Speed if it is reasonably
-    fast (base 80+) and Speed isn't already maxed, otherwise in HP; the last 2 in HP (or Defense)."""
-    base, mult = sheet["base_stats"], sheet["nature_multipliers"]
-    raised = [s for s in STATS[1:] if mult.get(s, 1) > 1]
-    plus = raised[0] if raised else ("atk" if base["atk"] >= base["spa"] else "spa")
-    second = "spe" if plus != "spe" and base["spe"] >= 80 else "hp"
-    spread = {s: 0 for s in STATS}
-    spread[plus] += 32
-    spread[second] = min(32, spread[second] + 32)
-    spread["hp" if spread["hp"] < 32 else "def"] += 2
-    return spread
 
 
 def sample_worlds(ctx: BattleContext, belief: np.ndarray, n: int, rng: np.random.Generator) -> list[tuple[int, ...]]:
@@ -194,9 +182,10 @@ class World:
 
 
 def build_world(battle: DoubleBattle, ctx: BattleContext, team_sets: list, opp_brought: tuple[int, ...], fmt: str,
-                request: str | None = None) -> World:  # fmt: skip
+                request: str | None = None, opp_spreads: dict[int, dict] | None = None) -> World:  # fmt: skip
     """A simulator battle spec for one world. `request="switch"` asks for end-of-turn replacements
-    (every fainted active Pokemon with a healthy teammate on the bench) instead of moves."""
+    (every fainted active Pokemon with a healthy teammate on the bench) instead of moves.
+    `opp_spreads` maps opponent team-sheet slots to Stat Points (default: `heuristic_spread`)."""
     pov, opp = battle.player_role, battle.opponent_role
     own_brought = [s for s, b in ctx.own_brought.items() if b == "yes"]
     own_order = _order(battle.active_pokemon, ctx.own_mons, own_brought)
@@ -217,7 +206,8 @@ def build_world(battle: DoubleBattle, ctx: BattleContext, team_sets: list, opp_b
         species = POKEDEX[sheet["species"]]["name"]
         moves = [m["id"] for m in sheet["moves"]]
         opp_team.append(_showdown_set(mon.name, species, sheet["item"], sheet["ability"], moves, sheet["nature"],
-                                      {"male": "M", "female": "F"}.get(sheet["gender"] or "", ""), heuristic_spread(sheet)))  # fmt: skip
+                                      {"male": "M", "female": "F"}.get(sheet["gender"] or "", ""),
+                                      (opp_spreads or {}).get(slot) or heuristic_spread(sheet)))  # fmt: skip
         opp_specs.append(_mon_spec(mon, moves, ctx, own=False))
 
     def side_conditions(conditions: dict) -> list[dict]:
@@ -545,6 +535,24 @@ def _outcome_value(result: dict) -> float:
 # ---------------------------------------------------------------------------
 
 
+def hp_changes(before: DoubleBattle, after: DoubleBattle) -> tuple[list, list]:
+    """Each side's Pokemon whose HP changed over a simulated turn, as [species, HP % before, HP %
+    after] (0 after = fainted): ours, then theirs."""
+    sides = []
+    for team_before, team_after in ((before.team, after.team), (before.opponent_team, after.opponent_team)):
+        changed = []
+        for key, mon in team_before.items():
+            new = team_after.get(key)
+            if new is None:
+                continue
+            hp_before = round(100 * mon.current_hp_fraction)
+            hp_after = 0 if new.fainted else round(100 * new.current_hp_fraction)
+            if hp_before != hp_after:
+                changed.append([POKEDEX.get(to_id_str(mon.species), {}).get("name", mon.species), hp_before, hp_after])
+        sides.append(changed)
+    return sides[0], sides[1]
+
+
 def solve_matrix(payoff: np.ndarray, iterations: int) -> np.ndarray:
     """Our mixed strategy for a zero-sum matrix game (we maximize `payoff`, rows are ours), by
     regret matching for both players; returns our average strategy."""
@@ -583,14 +591,22 @@ class MatrixSearch:
         self.rng = rng or np.random.default_rng()
         self.executor = ThreadPoolExecutor(len(pool))
         self.counter = itertools.count()
+        self.spreads = SpreadTable.load(fmt) if self.cfg.opponent_spreads == "table" else SpreadTable()
 
     def _seed(self) -> list[int]:
         return [int(x) for x in self.rng.integers(1, 2**16, 4)]
 
-    def _worlds(self, ctx: BattleContext, batch: dict) -> list[tuple[int, ...]]:
+    def _worlds(self, ctx: BattleContext, batch: dict) -> list[tuple[tuple[int, ...], dict[int, dict]]]:
+        """Worlds as (brought opponent slots, Stat Points per slot). When some opponent Pokemon's
+        spreads are sampled from the table, the back-line samples are repeated up to `cfg.worlds`
+        worlds, so that the search averages over several spreads."""
         with torch.no_grad():
             belief = torch.sigmoid(self.model.battle(batch)["belief"][0]).numpy()
-        return sample_worlds(ctx, belief, self.cfg.worlds, self.rng)
+        brought = sample_worlds(ctx, belief, self.cfg.worlds, self.rng)
+        sampled = any(self.spreads.entry(ctx.opp_sheet[s - 1]) is not None for b in brought for s in b)
+        if sampled:
+            brought = [brought[k % len(brought)] for k in range(self.cfg.worlds)]
+        return [(b, {s: self.spreads.sample(ctx.opp_sheet[s - 1], self.rng) for s in b}) for b in brought]
 
     def _root(self, battle: DoubleBattle, ctx: BattleContext, reply: dict, live_masks, tools) -> Position:
         """The root position of a built world, with both sides' exact options from the simulator
@@ -610,13 +626,18 @@ class MatrixSearch:
         self.executor.shutdown(wait=False)
 
     def choose(self, battle: DoubleBattle, ctx: BattleContext, batch: dict, ratings: dict, live_masks) -> tuple[tuple[int, int], dict]:
-        """Our joint action (option index per slot) and a summary for logging."""
+        """Our joint action (option index per slot) and a summary for logging. The summary's
+        "detail" holds everything the search looked at, for the decision log: per world the
+        opponent's assumed back line and Stat Points, both sides' candidates with their priors, the
+        payoff table and our solved strategy; and the final mix over our joint actions."""
         started = time.time()
         deadline = started + self.cfg.time_budget
         evaluator = Evaluator(self.model, self.cfg, ratings, self.value_fn)
         tools = (SideTools(ctx, own=True), SideTools(ctx, own=False))
         request = "switch" if any(battle.force_switch) else None
-        worlds = [build_world(battle, ctx, self.team_sets, w, self.format, request) for w in self._worlds(ctx, batch)]
+        plans = self._worlds(ctx, batch)
+        worlds = [build_world(battle, ctx, self.team_sets, brought, self.format, request, spreads)
+                  for brought, spreads in plans]
         sid = next(self.counter)
 
         def build(k: int):
@@ -629,19 +650,29 @@ class MatrixSearch:
         root_evals = evaluator(roots)
         if all(len(e.own) <= 1 for e in root_evals):
             joint = root_evals[0].own[0][0]
-            return joint, {"reason": "single candidate"}
+            return joint, {"reason": "single candidate", "detail": {"worlds": [], "mix": [[list(joint), 1.0, None]]}}
 
         mass: dict[tuple[int, int], float] = {}
         values: dict[tuple[int, int], list[float]] = {}
-        searched = 0
-        for world, root, ev in zip(worlds, roots, root_evals):
+        searched, world_details = 0, []
+        for (brought, spreads), world, root, ev in zip(plans, worlds, roots, root_evals):
             if time.time() > deadline and searched:
                 break
             table = self._world_table(battle, ctx, world, ev, root, evaluator, deadline)
             if table is None:
                 continue
-            payoff = table
+            payoff, columns, outcomes = table
             strategy = solve_matrix(payoff, self.cfg.solver_iterations)
+            world_details.append({
+                "value": round(float(ev.value), 6),
+                "opp_brought": list(brought),
+                "opp_spreads": {slot: [spread[s] for s in STATS] for slot, spread in spreads.items()},
+                "own": [[list(joint), round(prior, 4)] for joint, prior, _ in ev.own],
+                "opp": [[list(ev.opp[j][0]), round(ev.opp[j][1], 4)] for j in columns],
+                "payoff": np.round(payoff, 6).tolist(),
+                "strategy": np.round(strategy, 4).tolist(),
+                "outcomes": outcomes,
+            })  # fmt: skip
             for i, (joint, _, _) in enumerate(ev.own):
                 mass[joint] = mass.get(joint, 0.0) + float(strategy[i])
                 values.setdefault(joint, []).append(float(payoff[i].mean()))
@@ -651,17 +682,22 @@ class MatrixSearch:
         joints = list(mass)
         p = np.array([mass[j] for j in joints])
         pick = joints[int(self.rng.choice(len(joints), p=p / p.sum()))]
+        ranked = sorted(joints, key=lambda j: -mass[j])
         summary = {
             "worlds": searched,
             "seconds": round(time.time() - started, 2),
-            "top": [(j, round(mass[j] / searched, 3), round(float(np.mean(values[j])), 3))
-                    for j in sorted(joints, key=lambda j: -mass[j])[:4]],
+            "top": [(j, round(mass[j] / searched, 3), round(float(np.mean(values[j])), 3)) for j in ranked[:4]],
+            "detail": {
+                "worlds": world_details,
+                "mix": [[list(j), round(mass[j] / searched, 4), round(float(np.mean(values[j])), 6)] for j in ranked],
+            },
         }  # fmt: skip
         return pick, summary
 
     def _world_table(self, battle, ctx, world: World, ev: Evaluation, root: Position, evaluator: Evaluator, deadline):
-        """Payoff table [our candidates, their candidates] of mean win probability over seeds; their
-        candidates the simulator rejects in this world are dropped."""
+        """Payoff table [our candidates, their candidates] of mean win probability over seeds, and
+        the indices of their candidates kept (those the simulator rejects in this world are dropped),
+        and per kept cell each seed's [win probability, our HP changes, their HP changes]."""
         pov, opp = battle.player_role, battle.opponent_role
         pairs = []
         for i, (_, _, own_choice) in enumerate(ev.own):
@@ -690,26 +726,33 @@ class MatrixSearch:
 
         sums = np.zeros((len(ev.own), len(ev.opp)))
         counts = np.zeros((len(ev.own), len(ev.opp)))
+        # per cell, each seed's [win probability after the turn, our HP changes, their HP changes]
+        outcomes: dict[tuple[int, int], list] = {}
         positions, cells = [], []
         for i, j, result in results:
             if result.get("crashed"):
                 log.debug("simulator crashed: %s [%s]\n%s", result["error"], result.get("state"), "\n".join(result.get("tail", [])))
             if result.get("error"):
                 continue
-            if result["ended"]:
-                sums[i, j] += _outcome_value(result)
-                counts[i, j] += 1
-                continue
             battle_after, ctx_after = after_turn(battle, ctx, result["log"])
+            changes = hp_changes(battle, battle_after)
+            if result["ended"]:
+                value = _outcome_value(result)
+                sums[i, j] += value
+                counts[i, j] += 1
+                outcomes.setdefault((i, j), []).append([round(float(value), 6), *changes])
+                continue
             decision_type = decision_type_of(result["kinds"], pov, opp)
             positions.append(Position(battle_after, ctx_after, decision_type, None, None, policy=False))
-            cells.append((i, j))
-        for (i, j), e in zip(cells, evaluator(positions)):
+            cells.append((i, j, changes))
+        for (i, j, changes), e in zip(cells, evaluator(positions)):
             sums[i, j] += e.value
             counts[i, j] += 1
+            outcomes.setdefault((i, j), []).append([round(float(e.value), 6), *changes])
         seen = counts > 0
         valid_cols = [j for j in range(len(ev.opp)) if seen[:, j].all()]
         if not valid_cols:
             return None
         values = np.where(seen, sums / np.maximum(counts, 1), 0.5)
-        return values[:, valid_cols]
+        kept = [[outcomes.get((i, j), []) for j in valid_cols] for i in range(len(ev.own))]
+        return values[:, valid_cols], valid_cols, kept

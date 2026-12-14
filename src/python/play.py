@@ -33,6 +33,7 @@ from poke_env.player import DoubleBattleOrder, Player
 from poke_env.teambuilder import ConstantTeambuilder
 
 from checkpoint import LoadedModel, load_checkpoint
+from decision_log import DecisionLog, label_search, option_label, position, species_name, top_options
 from search import MatrixSearch, SearchConfig, can_search
 from simulator import SimPool
 from embed_state import BattleContext
@@ -58,7 +59,15 @@ log = logging.getLogger("destiny_knot")
 
 class DestinyKnotPlayer(Player):
     def __init__(self, model: LoadedModel, own_rating: float, seed: int | None = None,
-                 search_config: SearchConfig | None = None, sim_workers: int = 0, **kwargs):  # fmt: skip
+                 search_config: SearchConfig | None = None, sim_workers: int = 0, log_dir: Path | None = None,
+                 **kwargs):  # fmt: skip
+        """`log_dir`: write every decision to <log_dir>/decisions.jsonl (see decision_log.py) and
+        each finished battle's replay to <log_dir>/replays/."""
+        self.decisions = DecisionLog(log_dir) if log_dir is not None else None
+        url = getattr(kwargs.get("server_configuration"), "websocket_url", "") or ""
+        self.server_name = "local" if ("localhost" in url or "127.0.0.1" in url) else "showdown"
+        if log_dir is not None:
+            kwargs.setdefault("save_replays", str(Path(log_dir) / "replays"))
         super().__init__(**kwargs)
         self.model = model
         # opponent rating unknown in challenges; "format" rides along for the encoder
@@ -107,6 +116,11 @@ class DestinyKnotPlayer(Player):
                         match_nickname(battle, parts[2], parts[3], matched)
                     except Exception:  # never break message handling
                         log.warning("nickname matching failed for %s", parts, exc_info=True)
+        for parts in split_messages[1:]:
+            if len(parts) > 2 and parts[1] == "error" and battle is not None:
+                # e.g. a move blocked by the opponent's Imprison, which Showdown only reveals when tried:
+                # the choice above was not played, and poke-env chooses again
+                self._record({"battle": tag, "turn": battle.turn, "kind": "rejected", "message": parts[2]})
         await super()._handle_battle_message(split_messages)
         battle = self.battles.get(tag)
         live = self.live.get(tag)
@@ -152,6 +166,10 @@ class DestinyKnotPlayer(Player):
             ctx.own_mons[slot - 1]._selected_in_teampreview = True
         names = [ctx.own_mons[s - 1].species for s in live.selected]
         log.info("%s team preview: leads %s, back %s", battle.battle_tag, names[:2], names[2:])
+        self._record({"battle": battle.battle_tag, "kind": "team preview",
+                      "leads": [species_name(ctx.own_mons[s - 1]) for s in live.selected[:2]],
+                      "back": [species_name(ctx.own_mons[s - 1]) for s in live.selected[2:]],
+                      "opponent_team": [species_name(m) for m in ctx.opp_mons]})  # fmt: skip
         return "/team " + "".join(str(s) for s in live.selected)
 
     async def choose_move(self, battle: AbstractBattle):
@@ -172,15 +190,30 @@ class DestinyKnotPlayer(Player):
         masks, forced = request_legal_masks(battle, ctx)
         net = self.model.battle
         batch = battle_batch(self.model, battle, ctx, self.ratings, masks)
-        if self.search is not None and can_search(battle, forced):
+        record = None
+        if self.decisions is not None:
+            record = {"battle": battle.battle_tag, "turn": battle.turn,
+                      "kind": "replacement" if any(battle.force_switch) else "turn", "position": position(battle)}  # fmt: skip
+        if self.search is None:
+            how = "model (search off)"
+        elif not can_search(battle, forced):
+            how = "model (not searched: mid-turn switch or a forced move such as Recharge)"
+        else:
             try:
                 (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings, masks)
+                detail = summary.pop("detail", None)
                 log.info("%s turn %s: search -> %s %s", battle.battle_tag, battle.turn, (a, b), summary)
+                if record is not None:
+                    self._record({**record, "how": "search", "seconds": summary.get("seconds"),
+                                  "chosen": [option_label(battle, ctx, True, 0, a), option_label(battle, ctx, True, 1, b)],
+                                  "search": label_search(battle, ctx, detail) if detail else None})  # fmt: skip
                 return DoubleBattleOrder(option_order(battle, ctx, 0, a), option_order(battle, ctx, 1, b))
-            except Exception:
+            except Exception as e:
                 log.warning("search failed in %s turn %s; sampling from the model", battle.battle_tag, battle.turn, exc_info=True)
+                how = f"model (search failed: {e!r:.300})"
         with torch.no_grad():
             out = net(batch)
+            value = float(torch.sigmoid(out["value"][0]))
             a, probs_a = sample(out["policy"][0, 0], masks[0], self.rng)
             # Slot b can't switch to the same Pokemon or Mega Evolve as well
             mask_b = list(masks[1])
@@ -197,7 +230,26 @@ class DestinyKnotPlayer(Player):
             forced[pos] or option_order(battle, ctx, pos, choice) for pos, choice in ((0, a), (1, b))
         ]
         self._log_choice(battle, probs_a, probs_b, a, b)
+        if record is not None:
+            chosen = [f"forced: {forced[pos].message}" if forced[pos] else option_label(battle, ctx, True, pos, choice)
+                      for pos, choice in ((0, a), (1, b))]  # fmt: skip
+            self._record({**record, "how": how, "chosen": chosen, "value": round(value, 6),
+                          "model": {"a": top_options(battle, ctx, 0, probs_a), "b": top_options(battle, ctx, 1, probs_b)}})  # fmt: skip
         return DoubleBattleOrder(orders[0], orders[1])
+
+    def _record(self, record: dict):
+        """Writes a decision-log line; logging never affects play."""
+        if self.decisions is None:
+            return
+        try:
+            battle = self.battles.get(record.get("battle", ""))
+            self.decisions.write({
+                "server": self.server_name, "player": self.username,
+                "role": getattr(battle, "player_role", None), "opponent": getattr(battle, "opponent_username", None),
+                **record,
+            })  # fmt: skip
+        except Exception:
+            log.warning("writing the decision log failed", exc_info=True)
 
     def _log_choice(self, battle, probs_a, probs_b, a, b):
         if not log.isEnabledFor(logging.INFO):
@@ -209,6 +261,9 @@ class DestinyKnotPlayer(Player):
     def _battle_finished_callback(self, battle: AbstractBattle):
         result = "won" if battle.won else "lost" if battle.lost else "tied"
         log.info("%s finished: %s", battle.battle_tag, result)
+        replay = Path(self._save_replays) / f"{self.username} - {battle.battle_tag}.html" if self._save_replays else None
+        self._record({"battle": battle.battle_tag, "kind": "result", "result": result, "turns": battle.turn,
+                      "replay": str(replay.resolve()) if replay else None})  # fmt: skip
         self.live.pop(battle.battle_tag, None)
 
 
@@ -239,6 +294,9 @@ def main():
     parser.add_argument("--search-time", type=float, default=SearchConfig.time_budget, help="seconds of search per turn")
     parser.add_argument("--sim-workers", type=int, default=8, help="Showdown simulator processes for the search")
     parser.add_argument("--log-level", default="INFO")
+    parser.add_argument("--log-dir", type=Path, default=REPO / "logs" / "play",
+                        help="decision log (decisions.jsonl) and battle replays (replays/)")
+    parser.add_argument("--no-decision-log", action="store_true", help="don't write the decision log or replays")
     args = parser.parse_args()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -268,7 +326,10 @@ def main():
         accept_open_team_sheet=True,
         max_concurrent_battles=1,
         log_level=logging.WARNING,
+        log_dir=None if args.no_decision_log else args.log_dir,
     )
+    if not args.no_decision_log:
+        log.info("Decision log and replays: %s", args.log_dir)
     try:
         asyncio.run(serve(player, args.opponents, args.games))
     except KeyboardInterrupt:
