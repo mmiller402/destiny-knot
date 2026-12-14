@@ -112,15 +112,23 @@ class Split:
 class ShardedDataset:
     """Memory-mapped access to every shard plus normalization, for one dataset root."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, progress: bool = False):
         self.root = root
         self.vocabs = load_dataset_vocabs(root)
         self.normalize = Normalizer.from_root(root)
-        self.shards = [load_shard(p) for p in shard_paths(root)]
-        for number, shard in enumerate(self.shards):
-            ids = np.asarray(shard["battle_id"])
-            if len(ids) % 2 or not np.array_equal(ids[0::2], ids[1::2]):
+        paths = shard_paths(root)
+        self.shards = []
+        for number, path in enumerate(paths):
+            shard = load_shard(path)
+            # Rows 2k / 2k+1 are the two sides of one replay: sides alternate 1, 2 (cheap check;
+            # comparing every battle ID would read ~0.5 MB of text per shard)
+            pov = np.asarray(shard["battle_pov"])
+            ids = shard["battle_id"]
+            if len(pov) % 2 or not (np.all(pov[0::2] != pov[1::2]) and ids[0] == ids[1] and ids[-1] == ids[-2]):
                 raise ValueError(f"shard {number}: battle rows are not paired by replay")
+            self.shards.append(shard)
+            if progress and ((number + 1) % 25 == 0 or number + 1 == len(paths)):
+                print(f"  opened {number + 1}/{len(paths)} shards", flush=True)
 
     def split(self, split_code: int) -> Split:
         battles, decisions = [], []

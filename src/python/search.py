@@ -1,17 +1,20 @@
 """
-Search for Destiny Knot (stage 1: one-turn matrix search). See MODELS.md "Search".
+Search for Destiny Knot. See MODELS.md "Search".
 
-For a start-of-turn decision:
-1. Candidates: the top joint actions (slot a, slot b) for each side from the battle network's policy
-   heads (slot b conditioned on slot a), restricted to legal options.
-2. Worlds: the opponent's unrevealed back Pokemon are sampled from the belief head; their hidden
-   Stat Points use a heuristic spread (`heuristic_spread`). Each world is built in Pokemon Showdown's
-   simulator (sim_worker.js) from the observed state.
-3. Every (our candidate, their candidate) pair is played for one turn with several random seeds.
-   Each resulting position is fed into a copy of the live poke-env battle and scored by the value
-   head (a finished battle scores 1 or 0), so positions are encoded exactly as in training.
-4. Each world's payoff table is solved for a mixed strategy (regret matching); strategies are
-   averaged over worlds and our joint action is sampled from the result.
+A one-turn matrix search over Pokemon Showdown's own simulator (sim_worker.js), run at
+start-of-turn decisions and end-of-turn replacements: every pair of our top joint actions and the
+opponent's is played for one turn with several random seeds; each resulting position is scored by
+the value head, and the payoff table is solved for a mixed strategy (regret matching).
+
+Pieces:
+- Worlds: the opponent's unrevealed back Pokemon are sampled from the belief head; their hidden
+  Stat Points use a heuristic spread (`heuristic_spread`). Each world is built in the simulator from
+  the observed state.
+- Options: each side's legal options at a simulator position come from the simulator's own
+  request (`side_options`), so both sides only ever play legal choices.
+- Evaluation: a simulated position is fed into a copy of the live poke-env battle (`after_turn`)
+  and encoded exactly as in training; a finished battle scores 1 / 0.
+- Our joint action is sampled from the solved mixed strategies, summed over worlds.
 
 Anything that fails falls back to sampling from the model alone, so the bot never times out.
 """
@@ -19,6 +22,7 @@ Anything that fails falls back to sampling from the model alone, so the bot neve
 import copy
 import itertools
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -26,12 +30,21 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from poke_env.battle import DoubleBattle, Pokemon
+from poke_env.battle.double_battle import _SHOWDOWN_TARGET_SLOTS
 from poke_env.data import to_id_str
 
 from checkpoint import LoadedModel
-from embed_state import POKEDEX, STATS, BattleContext, current_pp, nature_multipliers, opponent_brought
+from embed_state import (
+    ACTION_SPACE_SIZE,
+    POKEDEX,
+    STATS,
+    BattleContext,
+    current_pp,
+    move_action_index,
+    opponent_brought,
+)
 from live import battle_arrays_for, forget_inactive, match_nickname, track_line
-from model_data import OPTION_MEGA, OPTION_MOVE_SLOT, OPTION_TARGET, concat, to_torch
+from model_data import concat, to_torch
 from simulator import SimPool, SimulatorError
 
 log = logging.getLogger("destiny_knot.search")
@@ -56,12 +69,12 @@ STAT_NAMES = {"hp": "hp", "atk": "atk", "def": "def", "spa": "spa", "spd": "spd"
 @dataclass
 class SearchConfig:
     time_budget: float = 10.0  # seconds per decision
-    own_candidates: int = 8  # joint actions kept per side
+    own_candidates: int = 8  # joint actions kept per side at each position
     opp_candidates: int = 8
     slot_a_candidates: int = 6  # slot-a options expanded when building joint actions
     worlds: int = 4  # samples of the opponent's unrevealed Pokemon
-    seeds: int = 3  # random seeds (damage rolls, crits, accuracy) per action pair
-    solver_iterations: int = 2000
+    seeds: int = 3  # random seeds per action pair
+    solver_iterations: int = 2000  # regret-matching iterations
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +193,10 @@ class World:
     opp_order: list[int]
 
 
-def build_world(battle: DoubleBattle, ctx: BattleContext, team_sets: list, opp_brought: tuple[int, ...], fmt: str) -> World:
+def build_world(battle: DoubleBattle, ctx: BattleContext, team_sets: list, opp_brought: tuple[int, ...], fmt: str,
+                request: str | None = None) -> World:  # fmt: skip
+    """A simulator battle spec for one world. `request="switch"` asks for end-of-turn replacements
+    (every fainted active Pokemon with a healthy teammate on the bench) instead of moves."""
     pov, opp = battle.player_role, battle.opponent_role
     own_brought = [s for s, b in ctx.own_brought.items() if b == "yes"]
     own_order = _order(battle.active_pokemon, ctx.own_mons, own_brought)
@@ -230,6 +246,7 @@ def build_world(battle: DoubleBattle, ctx: BattleContext, team_sets: list, opp_b
     spec = {
         "format": fmt,
         "turn": battle.turn,
+        "request": request,
         "field": field,
         "sides": {
             pov: {"name": names[pov], "team": own_team, "mons": own_specs, "mega_used": battle.used_mega_evolve,
@@ -241,29 +258,152 @@ def build_world(battle: DoubleBattle, ctx: BattleContext, team_sets: list, opp_b
     return World(spec, own_order, opp_order)
 
 
+
+
 # ---------------------------------------------------------------------------
-# Actions
+# Options from simulator requests
+# ---------------------------------------------------------------------------
+
+PASS_ONLY = [1] + [0] * (ACTION_SPACE_SIZE - 1)
+Options = list[dict[int, str]] | None  # per active slot: option index -> Showdown choice; None = nothing to choose
+
+
+def _target_slots(target: str) -> list[str]:
+    """Showdown move target ('adjacentAllyOrSelf') -> poke-env's target slots (['ally', 'self'])."""
+    return _SHOWDOWN_TARGET_SLOTS.get(re.sub(r"(?<!^)(?=[A-Z])", "_", target).upper(), ["empty"])
+
+
+class SideTools:
+    """Maps a side's simulator Pokemon to team-sheet slots (by name: worlds are built with the
+    live battle's names) and sheet slots to their move lists."""
+
+    def __init__(self, ctx: BattleContext, own: bool):
+        mons, sheets = (ctx.own_mons, ctx.own_sheet) if own else (ctx.opp_mons, ctx.opp_sheet)
+        self.by_name = {m.name: s for s, m in enumerate(mons, start=1)}
+        self.moves = {s: [m["id"] for m in sheet["moves"]] for s, sheet in enumerate(sheets, start=1)}
+
+    def slot(self, entry: dict) -> int | None:
+        return self.by_name.get(entry["ident"].split(": ", 1)[1])
+
+
+def side_options(request: dict | None, tools: SideTools, own_alive: list[bool], foe_alive: list[bool]) -> Options:
+    """Exact options for one side from the simulator's request (`wait` -> None). Moves keep their
+    team-sheet slot in the option index but are chosen by their position in the request; Struggle
+    and Recharge, which have no option of their own, are put on option 0."""
+    if not request or request.get("wait") or request.get("teamPreview"):
+        return None
+    mons = request["side"]["pokemon"]
+    slots = [tools.slot(m) for m in mons]
+    fainted = [m["condition"].endswith("fnt") for m in mons]
+    bench = {slots[k]: f"switch {k + 1}" for k in range(2, len(mons)) if not fainted[k] and slots[k]}
+    out: list[dict[int, str]] = []
+    if "forceSwitch" in request:
+        forced = request["forceSwitch"]
+        for pos in (0, 1):
+            opts: dict[int, str] = {}
+            if pos < len(forced) and forced[pos]:
+                opts = dict(bench)
+                if len(bench) < sum(1 for f in forced if f):
+                    opts[0] = "pass"
+            out.append(opts or {0: "pass"})
+        return out
+    actives = request.get("active") or []
+    for pos in (0, 1):
+        opts = {}
+        active = actives[pos] if pos < len(actives) else None
+        if active is not None and pos < len(mons) and not fainted[pos] and slots[pos]:
+            sheet = tools.moves[slots[pos]]
+            relative = {"self": -1 - pos, "ally": -2 + pos, "opp1": 1, "opp2": 2, "empty": 0}
+            mega = bool(active.get("canMegaEvo"))
+            for k, move in enumerate(active.get("moves", [])):
+                if move.get("disabled"):
+                    continue
+                if move["id"] not in sheet:
+                    opts.setdefault(0, f"move {k + 1}")
+                    continue
+                for t in sorted({relative[s] for s in _target_slots(move.get("target", "normal"))}):
+                    if (t < 0 and not own_alive[-t - 1]) or (t > 0 and not foe_alive[t - 1]):
+                        continue
+                    choice = f"move {k + 1}" + (f" {t}" if t else "")
+                    opts[move_action_index(sheet.index(move["id"]), t, False)] = choice
+                    if mega:
+                        opts[move_action_index(sheet.index(move["id"]), t, True)] = choice + " mega"
+            if not active.get("trapped"):
+                opts.update(bench)
+        out.append(opts or {0: "pass"})
+    return out
+
+
+def _masks(options: Options) -> list[list[int]]:
+    if options is None:
+        return [PASS_ONLY, PASS_ONLY]
+    return [[1 if i in opts else 0 for i in range(ACTION_SPACE_SIZE)] for opts in options]
+
+
+def _slot_b_mask(options: Options, a: int) -> list[int]:
+    """Slot b's options once slot a chose `a`: not the same switch-in, not a second Mega Evolution,
+    and not a second pass when both slots must be replaced and a Pokemon is left to send in."""
+    mask = list(_masks(options)[1])
+    if 1 <= a <= 6:
+        mask[a] = 0
+    if a >= 27:
+        mask[27:] = [0] * 20
+    if a == 0 and options is not None and options[1].get(0) == "pass" and any(mask[1:7]):
+        mask[0] = 0
+    if sum(mask) == 0:
+        mask[0] = 1
+    return mask
+
+
+def _joint_choice(options: Options, joint: tuple[int, int]) -> str | None:
+    if options is None:
+        return None
+    return ", ".join(options[pos].get(i, "pass") for pos, i in enumerate(joint))
+
+
+def decision_type_of(kinds: dict, pov: str, opp: str) -> str:
+    """Decision type of a simulator position from both sides' request kinds (move / switch / wait)."""
+    if kinds.get(pov) == "switch":
+        return "force_switch"
+    if kinds.get(opp) == "switch":
+        return "opponent_force_switch"
+    return "turn"
+
+
+def can_search(battle: DoubleBattle, forced: list) -> bool:
+    """Start-of-turn decisions and end-of-turn replacements (every slot asked to switch holds a
+    fainted Pokemon) are searched; mid-turn switches (U-turn, Eject Button) and decisions with a
+    move outside the option space (Recharge, Struggle) are not."""
+    if any(f is not None for f in forced):
+        return False
+    if not any(battle.force_switch):
+        return True
+    return all(mon is None or mon.fainted for mon, f in zip(battle.active_pokemon, battle.force_switch) if f)
+
+
+# ---------------------------------------------------------------------------
+# Evaluating positions with the battle network (batched)
 # ---------------------------------------------------------------------------
 
 
-def _slot_choice(index: int, order: list[int]) -> str | None:
-    """Option index -> Showdown choice for one active slot (None if impossible in this world)."""
-    if index == 0:
-        return "pass"
-    if index <= 6:
-        return f"switch {order.index(index) + 1}" if index in order else None
-    target = int(OPTION_TARGET[index])
-    choice = f"move {int(OPTION_MOVE_SLOT[index]) + 1}"
-    if target:
-        choice += f" {target}"
-    if OPTION_MEGA[index]:
-        choice += " mega"
-    return choice
+@dataclass
+class Position:
+    battle: DoubleBattle  # poke-env view of the position (a copy of the live battle)
+    ctx: BattleContext
+    decision_type: str
+    own: Options
+    opp: Options
+    policy: bool = True  # False: only the value is needed
 
 
-def joint_choice(joint: tuple[int, int], order: list[int]) -> str | None:
-    parts = [_slot_choice(index, order) for index in joint]
-    return None if None in parts else ", ".join(parts)
+Candidate = tuple[tuple[int, int], float, str | None]  # joint option indices, prior, Showdown choice
+
+
+@dataclass
+class Evaluation:
+    value: float  # P(we win)
+    own: list[Candidate]
+    opp: list[Candidate]
 
 
 def _softmax(logits: torch.Tensor) -> np.ndarray:
@@ -273,35 +413,131 @@ def _softmax(logits: torch.Tensor) -> np.ndarray:
     return p / p.sum()
 
 
-def joint_candidates(model: LoadedModel, batch: dict, prefix: str, k_a: int, k: int) -> list[tuple[tuple[int, int], float]]:
-    """Top-k joint actions (slot a, slot b) for one side with their probabilities p(a) * p(b | a).
-    Slot b can't switch to slot a's switch-in or Mega Evolve as well."""
-    net = model.battle
-    with torch.no_grad():
-        p_a = _softmax(net(batch)[f"{prefix}policy"][0, 0])
-        legal_a = batch[f"{prefix}legal"][0, 0].numpy()
-        top_a = [int(i) for i in np.argsort(-p_a)[:k_a] if legal_a[i] and p_a[i] > 0]
-        rows = len(top_a)
-        repeated = {key: value.repeat(rows, *[1] * (value.dim() - 1)) for key, value in batch.items()}
-        legal_b = repeated[f"{prefix}legal"][:, 1].clone()
-        for r, a in enumerate(top_a):
-            if 1 <= a <= 6:
-                legal_b[r, a] = False
-            if a >= 27:
-                legal_b[r, 27:] = False
-            if not legal_b[r].any():
-                legal_b[r, 0] = True
-        repeated[f"{prefix}legal"] = torch.stack([repeated[f"{prefix}legal"][:, 0], legal_b], dim=1)
-        override = {prefix: torch.tensor(top_a)}
-        logits_b = net(repeated, partner_override=override)[f"{prefix}policy"][:, 1]
-    joints = []
-    for r, a in enumerate(top_a):
-        p_b = _softmax(logits_b[r])
-        for b in np.argsort(-p_b)[:k]:
-            if legal_b[r, b] and p_b[b] > 0:
-                joints.append(((a, int(b)), float(p_a[a] * p_b[b])))
-    joints.sort(key=lambda x: -x[1])
-    return joints[:k]
+class Evaluator:
+    """Value and top joint actions for both sides at many positions, in two network passes: one
+    for the value and slot a's policy, one for slot b conditioned on each side's top slot-a options."""
+
+    def __init__(self, model: LoadedModel, cfg: "SearchConfig", ratings: dict, value_fn=None):
+        self.model, self.cfg, self.ratings, self.value_fn = model, cfg, ratings, value_fn
+
+    def __call__(self, positions: list[Position]) -> list[Evaluation]:
+        if not positions:
+            return []
+        net = self.model.battle
+        rows = [battle_arrays_for(self.model, p.battle, p.ctx, self.ratings, _masks(p.own), p.decision_type, _masks(p.opp))
+                for p in positions]  # fmt: skip
+        batch = to_torch(concat(rows))
+        with torch.no_grad():
+            encoded = net.encode(batch)
+            first = net(batch, encoded=encoded)
+        if self.value_fn is not None:
+            values = [float(self.value_fn(p.battle, p.ctx)) for p in positions]
+        else:
+            values = torch.sigmoid(first["value"]).tolist()
+
+        # Second pass: one row per top slot-a option (own and opponent overrides share rows)
+        sides = (("", "own", self.cfg.own_candidates), ("opp_", "opp", self.cfg.opp_candidates))
+        index, override, legal_b, plans = [], {"": [], "opp_": []}, {"": [], "opp_": []}, []
+        for n, p in enumerate(positions):
+            if not p.policy:
+                plans.append(None)
+                continue
+            tops, probs_a = {}, {}
+            for prefix, attr, _ in sides:
+                options = getattr(p, attr)
+                probs_a[prefix] = _softmax(first[f"{prefix}policy"][n, 0])
+                if options is None:
+                    tops[prefix] = []
+                else:
+                    order = np.argsort(-probs_a[prefix])
+                    tops[prefix] = [int(i) for i in order if int(i) in options[0]][: self.cfg.slot_a_candidates]
+            start = len(index)
+            for r in range(max(1, *(len(t) for t in tops.values()))):
+                index.append(n)
+                for prefix, attr, _ in sides:
+                    top = tops[prefix]
+                    a = top[min(r, len(top) - 1)] if top else 0
+                    override[prefix].append(a)
+                    legal_b[prefix].append(_slot_b_mask(getattr(p, attr), a) if top else PASS_ONLY)
+            plans.append((start, tops, probs_a))
+        second = None
+        if index:
+            rows_b = {key: value[torch.tensor(index)] for key, value in batch.items()}  # (inputs the heads read)
+            for prefix in ("", "opp_"):
+                rows_b[f"{prefix}legal"] = torch.stack(
+                    [rows_b[f"{prefix}legal"][:, 0], torch.tensor(legal_b[prefix], dtype=torch.bool)], dim=1
+                )
+            rows = torch.tensor(index)
+            with torch.no_grad():
+                second = net(rows_b, partner_override={k: torch.tensor(v) for k, v in override.items()},
+                             encoded=tuple(x[rows] for x in encoded))  # fmt: skip
+
+        out = []
+        for n, p in enumerate(positions):
+            plan = plans[n]
+            cands = {}
+            for prefix, attr, k in sides:
+                options = getattr(p, attr)
+                if options is None:
+                    cands[attr] = [((0, 0), 1.0, None)]
+                    continue
+                if plan is None:
+                    cands[attr] = []
+                    continue
+                start, tops, probs_a = plan
+                joints = []
+                for r, a in enumerate(tops[prefix]):
+                    mask_b = legal_b[prefix][start + r]
+                    p_b = _softmax(second[f"{prefix}policy"][start + r, 1])
+                    for b in np.argsort(-p_b)[:k]:
+                        if mask_b[b]:
+                            joints.append(((a, int(b)), float(probs_a[prefix][a] * p_b[b])))
+                joints.sort(key=lambda x: -x[1])
+                joints = joints[:k]
+                total = sum(prior for _, prior in joints) or 1.0
+                cands[attr] = [(joint, prior / total, _joint_choice(options, joint)) for joint, prior in joints]
+            out.append(Evaluation(values[n], cands["own"], cands["opp"]))
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Applying simulated turns to a copy of the live battle
+# ---------------------------------------------------------------------------
+
+_SKIP_LINES = {"", "t:", "j", "l", "inactive", "split", "gametype", "player", "teamsize", "gen", "tier", "rule",
+               "start", "win", "tie", "debug", "html", "raw"}  # fmt: skip
+
+
+def after_turn(battle: DoubleBattle, ctx: BattleContext, lines: list[str]) -> tuple[DoubleBattle, BattleContext]:
+    """The position after simulated protocol lines: the simulator's view (from our side) is fed
+    into a copy of `battle`, so it is encoded exactly like a live position."""
+    memo: dict = {}
+    battle_copy = copy.deepcopy(battle, memo)
+    # The context's team sheets never change, so they are shared; its Pokemon and trackers
+    # (keyed by id(Pokemon)) are pointed at the copied Pokemon
+    ctx_copy = copy.copy(ctx)
+    ctx_copy.own_mons = [memo.get(id(m), m) for m in ctx.own_mons]
+    ctx_copy.opp_mons = [memo.get(id(m), m) for m in ctx.opp_mons]
+    ctx_copy.last_move = {id(memo[k]): v for k, v in ctx.last_move.items() if k in memo}
+    ctx_copy.disabled_move = {id(memo[k]): v for k, v in ctx.disabled_move.items() if k in memo}
+    matched: set[str] = set()
+    for line in lines:
+        parts = line.split("|")
+        if len(parts) < 2 or parts[1] in _SKIP_LINES:
+            continue
+        try:
+            if len(parts) > 3 and parts[1] in ("switch", "drag", "replace"):
+                match_nickname(battle_copy, parts[2], parts[3], matched)
+            battle_copy.parse_message(parts)
+            track_line(battle_copy, ctx_copy, parts)
+        except Exception:
+            continue  # a message poke-env can't apply doesn't stop the evaluation
+    forget_inactive(ctx_copy)
+    return battle_copy, ctx_copy
+
+
+def _outcome_value(result: dict) -> float:
+    return 1.0 if result["winner"] == "self" else 0.0 if result["winner"] == "opponent" else 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +570,9 @@ def solve_matrix(payoff: np.ndarray, iterations: int) -> np.ndarray:
 
 
 class MatrixSearch:
+    """One-turn search: every (our candidate, their candidate) pair is played for one turn with
+    several seeds in each world; each world's payoff table is solved and the strategies averaged."""
+
     def __init__(self, model: LoadedModel, pool: SimPool, team_sets: list, fmt: str, cfg: SearchConfig | None = None,
                  rng: np.random.Generator | None = None, value_fn=None):  # fmt: skip
         """`value_fn(battle, ctx) -> win probability` replaces the value head when given (for testing
@@ -345,143 +584,132 @@ class MatrixSearch:
         self.executor = ThreadPoolExecutor(len(pool))
         self.counter = itertools.count()
 
-    def choose(self, battle: DoubleBattle, ctx: BattleContext, batch: dict, ratings: dict) -> tuple[tuple[int, int], dict]:
+    def _seed(self) -> list[int]:
+        return [int(x) for x in self.rng.integers(1, 2**16, 4)]
+
+    def _worlds(self, ctx: BattleContext, batch: dict) -> list[tuple[int, ...]]:
+        with torch.no_grad():
+            belief = torch.sigmoid(self.model.battle(batch)["belief"][0]).numpy()
+        return sample_worlds(ctx, belief, self.cfg.worlds, self.rng)
+
+    def _root(self, battle: DoubleBattle, ctx: BattleContext, reply: dict, live_masks, tools) -> Position:
+        """The root position of a built world, with both sides' exact options from the simulator
+        (ours restricted to what the live request allows)."""
+        pov, opp = battle.player_role, battle.opponent_role
+        own = side_options(reply["requests"][pov], tools[0], reply["actives"][pov], reply["actives"][opp])
+        if own is None:
+            raise SimulatorError("the simulator has no decision for us in this position")
+        own = [{i: c for i, c in opts.items() if live_masks[pos][i]} for pos, opts in enumerate(own)]
+        if not all(own):
+            raise SimulatorError("the simulator's options don't match the live request")
+        theirs = side_options(reply["requests"][opp], tools[1], reply["actives"][opp], reply["actives"][pov])
+        decision_type = "force_switch" if any(battle.force_switch) else "turn"
+        return Position(battle, ctx, decision_type, own, theirs)
+
+    def close(self):
+        self.executor.shutdown(wait=False)
+
+    def choose(self, battle: DoubleBattle, ctx: BattleContext, batch: dict, ratings: dict, live_masks) -> tuple[tuple[int, int], dict]:
         """Our joint action (option index per slot) and a summary for logging."""
         started = time.time()
         deadline = started + self.cfg.time_budget
-        own = joint_candidates(self.model, batch, "", self.cfg.slot_a_candidates, self.cfg.own_candidates)
-        opp = joint_candidates(self.model, batch, "opp_", self.cfg.slot_a_candidates, self.cfg.opp_candidates)
-        if not own:
-            raise ValueError("no legal joint actions")
-        if len(own) == 1 or not opp:
-            return own[0][0], {"reason": "single candidate", "candidates": own}
-        with torch.no_grad():
-            belief = torch.sigmoid(self.model.battle(batch)["belief"][0]).numpy()
-        worlds = sample_worlds(ctx, belief, self.cfg.worlds, self.rng)
+        evaluator = Evaluator(self.model, self.cfg, ratings, self.value_fn)
+        tools = (SideTools(ctx, own=True), SideTools(ctx, own=False))
+        request = "switch" if any(battle.force_switch) else None
+        worlds = [build_world(battle, ctx, self.team_sets, w, self.format, request) for w in self._worlds(ctx, batch)]
+        sid = next(self.counter)
 
-        strategies, tables = [], []
-        for opp_brought in worlds:
-            if time.time() > deadline and strategies:
+        def build(k: int):
+            return self.pool.worker(k).call("build", key=f"r{sid}", spec=worlds[k].spec)
+
+        replies = list(self.executor.map(build, range(len(worlds))))
+        for k in range(len(worlds)):
+            self.pool.worker(k).call("drop", key=f"r{sid}")
+        roots = [self._root(battle, ctx, reply, live_masks, tools) for reply in replies]
+        root_evals = evaluator(roots)
+        if all(len(e.own) <= 1 for e in root_evals):
+            joint = root_evals[0].own[0][0]
+            return joint, {"reason": "single candidate"}
+
+        mass: dict[tuple[int, int], float] = {}
+        values: dict[tuple[int, int], list[float]] = {}
+        searched = 0
+        for world, root, ev in zip(worlds, roots, root_evals):
+            if time.time() > deadline and searched:
                 break
-            world = build_world(battle, ctx, self.team_sets, opp_brought, self.format)
-            table = self._world_table(battle, ctx, world, own, opp, ratings, deadline)
+            table = self._world_table(battle, ctx, world, ev, root, evaluator, deadline)
             if table is None:
                 continue
-            payoff, valid_cols = table
-            strategies.append(solve_matrix(payoff[:, valid_cols], self.cfg.solver_iterations))
-            tables.append(payoff[:, valid_cols].mean(axis=1))
-        if not strategies:
+            payoff = table
+            strategy = solve_matrix(payoff, self.cfg.solver_iterations)
+            for i, (joint, _, _) in enumerate(ev.own):
+                mass[joint] = mass.get(joint, 0.0) + float(strategy[i])
+                values.setdefault(joint, []).append(float(payoff[i].mean()))
+            searched += 1
+        if not mass:
             raise SimulatorError("no world could be searched")
-        strategy = np.mean(strategies, axis=0)
-        pick = int(self.rng.choice(len(own), p=strategy / strategy.sum()))
+        joints = list(mass)
+        p = np.array([mass[j] for j in joints])
+        pick = joints[int(self.rng.choice(len(joints), p=p / p.sum()))]
         summary = {
-            "worlds": len(strategies),
+            "worlds": searched,
             "seconds": round(time.time() - started, 2),
-            "candidates": [
-                (own[i][0], round(own[i][1], 3), round(float(strategy[i]), 3), round(float(np.mean([t[i] for t in tables])), 3))
-                for i in np.argsort(-strategy)[:4]
-            ],
-        }
-        return own[pick][0], summary
+            "top": [(j, round(mass[j] / searched, 3), round(float(np.mean(values[j])), 3))
+                    for j in sorted(joints, key=lambda j: -mass[j])[:4]],
+        }  # fmt: skip
+        return pick, summary
 
-    def _world_table(self, battle, ctx, world: World, own, opp, ratings, deadline):
-        """Payoff table [own candidates, opponent candidates] of mean win probability, plus the
-        opponent columns that are possible in this world."""
+    def _world_table(self, battle, ctx, world: World, ev: Evaluation, root: Position, evaluator: Evaluator, deadline):
+        """Payoff table [our candidates, their candidates] of mean win probability over seeds; their
+        candidates the simulator rejects in this world are dropped."""
+        pov, opp = battle.player_role, battle.opponent_role
         pairs = []
-        for i, (own_joint, _) in enumerate(own):
-            own_choice = joint_choice(own_joint, world.own_order)
-            if own_choice is None:
-                return None
-            for j, (opp_joint, _) in enumerate(opp):
-                opp_choice = joint_choice(opp_joint, world.opp_order)
-                if opp_choice is not None:
-                    pairs.append((i, j, {battle.player_role: own_choice, battle.opponent_role: opp_choice}))
-        if not pairs:
+        for i, (_, _, own_choice) in enumerate(ev.own):
+            for j, (_, _, opp_choice) in enumerate(ev.opp):
+                choices = {pov: own_choice, opp: opp_choice}
+                pairs.append((i, j, {role: c for role, c in choices.items() if c is not None}))
+        if not pairs or not ev.opp:
             return None
-        seeds = [[int(x) for x in self.rng.integers(1, 2**16, 4)] for _ in range(self.cfg.seeds)]
+        seeds = [self._seed() for _ in range(self.cfg.seeds)]
         chunks = [pairs[k :: len(self.pool)] for k in range(len(self.pool))]
+        key = f"w{next(self.counter)}"
 
         def run(worker_index: int, chunk):
             if not chunk:
                 return []
             worker = self.pool.worker(worker_index)
-            key = f"w{next(self.counter)}"
             worker.call("build", key=key, spec=world.spec)
             try:
-                reply = worker.call("step", key=key, pov=battle.player_role, choices=[c for _, _, c in chunk], seeds=seeds)
+                reply = worker.call("step", key=key, pov=pov, choices=[c for _, _, c in chunk], seeds=seeds)
             finally:
                 worker.call("drop", key=key)
-            out = []
-            for n, (i, j, _) in enumerate(chunk):
-                for s in range(len(seeds)):
-                    out.append((i, j, reply["results"][n * len(seeds) + s]))
-            return out
+            return [(i, j, reply["results"][n * len(seeds) + s]) for n, (i, j, _) in enumerate(chunk) for s in range(len(seeds))]
 
         futures = [self.executor.submit(run, w, chunk) for w, chunk in enumerate(chunks)]
         results = [r for f in futures for r in f.result(timeout=max(1.0, deadline - time.time() + 5))]
 
-        values = np.full((len(own), len(opp)), np.nan)
-        sums = np.zeros((len(own), len(opp)))
-        counts = np.zeros((len(own), len(opp)))
-        rows, positions = [], []
+        sums = np.zeros((len(ev.own), len(ev.opp)))
+        counts = np.zeros((len(ev.own), len(ev.opp)))
+        positions, cells = [], []
         for i, j, result in results:
+            if result.get("crashed"):
+                log.debug("simulator crashed: %s [%s]\n%s", result["error"], result.get("state"), "\n".join(result.get("tail", [])))
             if result.get("error"):
                 continue
             if result["ended"]:
-                sums[i, j] += 1.0 if result["winner"] == "self" else 0.0 if result["winner"] == "opponent" else 0.5
+                sums[i, j] += _outcome_value(result)
                 counts[i, j] += 1
-            else:
-                battle_after, ctx_after, decision_type = self._after_turn(battle, ctx, result["log"])
-                if self.value_fn is not None:
-                    sums[i, j] += self.value_fn(battle_after, ctx_after)
-                    counts[i, j] += 1
-                    continue
-                positions.append((i, j))
-                pass_only = [[1] + [0] * 46, [1] + [0] * 46]
-                rows.append(battle_arrays_for(self.model, battle_after, ctx_after, ratings, pass_only, decision_type))
-        if rows:
-            with torch.no_grad():
-                win = torch.sigmoid(self.model.battle(to_torch(concat(rows)))["value"]).numpy()
-            for (i, j), v in zip(positions, win):
-                sums[i, j] += v
-                counts[i, j] += 1
+                continue
+            battle_after, ctx_after = after_turn(battle, ctx, result["log"])
+            decision_type = decision_type_of(result["kinds"], pov, opp)
+            positions.append(Position(battle_after, ctx_after, decision_type, None, None, policy=False))
+            cells.append((i, j))
+        for (i, j), e in zip(cells, evaluator(positions)):
+            sums[i, j] += e.value
+            counts[i, j] += 1
         seen = counts > 0
-        values[seen] = sums[seen] / counts[seen]
-        valid_cols = [j for j in range(len(opp)) if seen[:, j].all()]
+        valid_cols = [j for j in range(len(ev.opp)) if seen[:, j].all()]
         if not valid_cols:
             return None
-        return np.nan_to_num(values, nan=0.5), valid_cols
-
-    def _after_turn(self, battle: DoubleBattle, ctx: BattleContext, lines: list[str]):
-        """The position after a simulated turn, as (battle, context, decision type): the simulator's
-        view of the turn is fed into a copy of the live battle, so it is encoded like any live position."""
-        memo: dict = {}
-        battle_copy = copy.deepcopy(battle, memo)
-        # The context's team sheets never change, so they are shared; its Pokemon and trackers
-        # (keyed by id(Pokemon)) are pointed at the copied Pokemon
-        ctx_copy = copy.copy(ctx)
-        ctx_copy.own_mons = [memo.get(id(m), m) for m in ctx.own_mons]
-        ctx_copy.opp_mons = [memo.get(id(m), m) for m in ctx.opp_mons]
-        ctx_copy.last_move = {id(memo[k]): v for k, v in ctx.last_move.items() if k in memo}
-        ctx_copy.disabled_move = {id(memo[k]): v for k, v in ctx.disabled_move.items() if k in memo}
-        matched: set[str] = set()
-        new_turn = False
-        for line in lines:
-            parts = line.split("|")
-            if len(parts) < 2 or parts[1] in ("", "t:", "j", "l", "inactive", "split", "gametype", "player", "teamsize",
-                                               "gen", "tier", "rule", "start", "win", "tie", "debug", "html", "raw"):
-                continue
-            if parts[1] == "turn":
-                new_turn = True
-            try:
-                if len(parts) > 3 and parts[1] in ("switch", "drag", "replace"):
-                    match_nickname(battle_copy, parts[2], parts[3], matched)
-                battle_copy.parse_message(parts)
-                track_line(battle_copy, ctx_copy, parts)
-            except Exception:
-                continue  # a message poke-env can't apply doesn't stop the evaluation
-        forget_inactive(ctx_copy)
-        return battle_copy, ctx_copy, "turn" if new_turn else "force_switch"
-
-    def close(self):
-        self.executor.shutdown(wait=False)
+        values = np.where(seen, sums / np.maximum(counts, 1), 0.5)
+        return values[:, valid_cols]

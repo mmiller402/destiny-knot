@@ -4,7 +4,8 @@
 //   {"id": 1, "cmd": "build", "key": "...", "spec": {...}}   build a battle in a given position, keep it
 //   {"id": 2, "cmd": "step", "key": "...", "pov": "p1", "choices": [{"p1": "...", "p2": "..."}], "seeds": [[1,2,3,4], ...]}
 //        for every (choices, seed) pair: copy the kept battle, play one turn, report the POV player's
-//        view of what happened (protocol lines), whether the battle ended, and who won
+//        view of what happened (protocol lines), whether the battle ended, who won, and each side's
+//        next request kind
 //   {"id": 3, "cmd": "drop", "key": "..."}                    forget a kept battle
 // and gets one JSON line back: {"id": 1, "ok": true, ...} or {"id": 1, "ok": false, "error": "..."}.
 //
@@ -104,6 +105,9 @@ function patchSide(battle, side, spec) {
 	}
 	const foes = side.foe.active.filter(p => p && !p.fainted);
 	side.pokemon.forEach((pokemon, i) => patchPokemon(battle, side, pokemon, spec.mons[i] || {}, foes));
+	// Showdown counts Pokemon left only as they faint in battle, and ends the battle when a side's
+	// count reaches 0: Pokemon that fainted before the position was built must be taken off
+	side.pokemonLeft = side.pokemon.filter(p => !p.fainted).length;
 	if (spec.mega_used) for (const pokemon of side.pokemon) pokemon.canMegaEvo = false;
 }
 
@@ -137,11 +141,86 @@ function build(spec) {
 	for (const role of ['p1', 'p2']) patchSide(battle, battle.getSide(role), spec.sides[role]);
 	patchField(battle, spec.field || {});
 	battle.turn = spec.turn || battle.turn;
-	battle.makeRequest('move');
+	let switching = false;
+	if (spec.request === 'switch') {
+		// End-of-turn replacements: every fainted active Pokemon with a healthy teammate on the bench
+		for (const side of battle.sides) {
+			const bench = side.pokemon.slice(side.active.length).some(p => !p.fainted);
+			for (const p of side.active) {
+				if (p && p.fainted && bench) { p.switchFlag = true; switching = true; }
+			}
+		}
+	}
+	if (switching) {
+		// As in a real battle: the replacement request comes at the end of a turn, with nothing left
+		// in the queue, so once both sides have chosen the switches run and the next turn starts
+		battle.queue.clear();
+		battle.midTurn = true;
+	}
+	try {
+		battle.makeRequest(switching ? 'switch' : 'move');
+	} catch (e) {
+		throw new Error(`${e.message} [request ${spec.request || 'move'}; ${stateSummary(battle)}]`);
+	}
+	clearLog(battle);
 	const snapshot = battle.toJSON();
-	const requests = {};
-	for (const side of battle.sides) requests[side.id] = side.activeRequest;
-	return {snapshot, requests, hp: battle.sides.map(s => s.pokemon.map(p => [p.species.id, p.hp, p.maxhp]))};
+	return {snapshot, hp: battle.sides.map(s => s.pokemon.map(p => [p.species.id, p.hp, p.maxhp])), ...describe(battle)};
+}
+
+// Each side's request kind: 'move', 'switch' (replacing a Pokemon), 'wait' (nothing to choose) or null
+function kinds(battle) {
+	const out = {};
+	for (const side of battle.sides) {
+		const r = battle.ended ? null : side.activeRequest;
+		out[side.id] = !r ? null : r.wait ? 'wait' : r.forceSwitch ? 'switch' : r.teamPreview ? 'teampreview' : 'move';
+	}
+	return out;
+}
+
+// What the search needs to know about a position: each side's request and which actives are alive
+function describe(battle) {
+	const requests = {}, actives = {};
+	for (const side of battle.sides) {
+		requests[side.id] = side.activeRequest || null;
+		actives[side.id] = side.active.map(p => !!p && !p.fainted);
+	}
+	return {requests, actives, kinds: kinds(battle)};
+}
+
+// Kept battles have an empty log, and every copy gets a fresh one: Battle.fromJSON reuses the
+// snapshot's log array, so copies would otherwise append to one shared log until Showdown's
+// 1,000-line guard ("Infinite loop") stops them
+function clearLog(battle) {
+	battle.log = [];
+	battle.sentLogPos = 0;
+	battle.lastMoveLine = -1;
+}
+
+function copyOf(snapshot) {
+	const battle = Battle.fromJSON(snapshot);
+	clearLog(battle);
+	return battle;
+}
+
+// For error reports: each side's Pokemon (* = active) with HP and fainted / switch flags
+function stateSummary(battle) {
+	return battle.sides.map(side => side.id + ' ' + side.pokemon.map((p, i) =>
+		`${i < side.active.length ? '*' : ''}${p.species.id}:${p.hp}${p.fainted ? 'F' : ''}${p.switchFlag ? 'S' : ''}`).join(' ')).join(' | ');
+}
+
+function play(battle, choices) {
+	for (const role of ['p1', 'p2']) {
+		if (!choices[role]) continue;
+		if (!battle.choose(role, choices[role])) {
+			return `${role} choice "${choices[role]}" rejected: ${battle.getSide(role).choice.error}`;
+		}
+	}
+	return null;
+}
+
+function winnerOf(battle, pov) {
+	if (!battle.ended) return null;
+	return battle.winner === battle.getSide(pov).name ? 'self' : battle.winner ? 'opponent' : 'tie';
 }
 
 // The POV player's view of the log: their own lines with exact HP, everyone else's public lines
@@ -166,26 +245,21 @@ function step(key, pov, choiceSets, seeds) {
 	const results = [];
 	for (const choices of choiceSets) {
 		for (const seed of seeds) {
-			const battle = Battle.fromJSON(snapshot);
+			const battle = copyOf(snapshot);
 			battle.prng = new PRNG(seed);
 			const start = battle.log.length;
-			let error = null;
-			for (const role of ['p1', 'p2']) {
-				if (!choices[role]) continue;
-				if (!battle.choose(role, choices[role])) {
-					error = `${role} choice "${choices[role]}" rejected: ${battle.getSide(role).choice.error}`;
-					break;
-				}
+			let error;
+			try {
+				error = play(battle, choices);
+			} catch (e) {
+				results.push({error: `simulator: ${e && e.message}`, crashed: true, state: stateSummary(battle), tail: battle.log.slice(-12)});
+				continue;
 			}
 			if (error) {
 				results.push({error});
 				continue;
 			}
-			results.push({
-				log: perspective(battle.log.slice(start), pov),
-				ended: battle.ended,
-				winner: battle.ended ? (battle.winner === battle.getSide(pov).name ? 'self' : battle.winner ? 'opponent' : 'tie') : null,
-			});
+			results.push({log: perspective(battle.log.slice(start), pov), ended: battle.ended, winner: winnerOf(battle, pov), kinds: kinds(battle)});
 		}
 	}
 	return results;
@@ -200,7 +274,7 @@ rl.on('line', line => {
 		if (request.cmd === 'build') {
 			const built = build(request.spec);
 			kept.set(request.key, built.snapshot);
-			reply = {requests: built.requests, hp: built.hp};
+			reply = {requests: built.requests, actives: built.actives, kinds: built.kinds, hp: built.hp};
 		} else if (request.cmd === 'step') {
 			reply = {results: step(request.key, request.pov, request.choices, request.seeds)};
 		} else if (request.cmd === 'drop') {

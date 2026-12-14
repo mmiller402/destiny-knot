@@ -33,7 +33,7 @@ from poke_env.player import DoubleBattleOrder, Player
 from poke_env.teambuilder import ConstantTeambuilder
 
 from checkpoint import LoadedModel, load_checkpoint
-from search import MatrixSearch, SearchConfig
+from search import MatrixSearch, SearchConfig, can_search
 from simulator import SimPool
 from embed_state import BattleContext
 from live import (
@@ -68,10 +68,17 @@ class DestinyKnotPlayer(Player):
         team = kwargs.get("team")
         self.team_sets = ConstantTeambuilder(team).team if isinstance(team, str) else []
         # Search (optional): Showdown simulator workers + one-turn matrix search
-        self.search: MatrixSearch | None = None
+        self.search = None
         if search_config is not None and sim_workers > 0:
             pool = SimPool(sim_workers)
             self.search = MatrixSearch(model, pool, self.team_sets, kwargs.get("battle_format", ""), search_config, self.rng)
+
+    def update_team(self, team):
+        """Switches to another team (between battles); the search builds its worlds from it."""
+        super().update_team(team)
+        self.team_sets = ConstantTeambuilder(team).team if isinstance(team, str) else []
+        if getattr(self, "search", None) is not None:
+            self.search.team_sets = self.team_sets
 
     def _fill_own_sets(self, battle: DoubleBattle):
         """Showdown's request doesn't include natures; take them (and anything else missing)
@@ -165,9 +172,9 @@ class DestinyKnotPlayer(Player):
         masks, forced = request_legal_masks(battle, ctx)
         net = self.model.battle
         batch = battle_batch(self.model, battle, ctx, self.ratings, masks)
-        if self.search is not None and not any(battle.force_switch) and forced == [None, None]:
+        if self.search is not None and can_search(battle, forced):
             try:
-                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings)
+                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings, masks)
                 log.info("%s turn %s: search -> %s %s", battle.battle_tag, battle.turn, (a, b), summary)
                 return DoubleBattleOrder(option_order(battle, ctx, 0, a), option_order(battle, ctx, 1, b))
             except Exception:

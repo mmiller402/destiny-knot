@@ -456,12 +456,13 @@ class BattleNet(nn.Module):
         found = [(position[:, side] == code) for code in self.active_codes]
         return [f.float().argmax(-1) for f in found], [f.any(-1) for f in found]
 
-    def forward(self, b: dict, partner_override: dict | None = None) -> dict[str, torch.Tensor]:
+    def forward(self, b: dict, partner_override: dict | None = None, encoded: tuple | None = None) -> dict[str, torch.Tensor]:
         """Policy logits [B,2,47] for the POV player ('policy') and the opponent ('opp_policy'),
         value logit [B], belief logits [B,6]. Slot b is conditioned on slot a's labelled option
         (teacher forcing); pass partner_override={"": idx, "opp_": idx} to condition on chosen
-        options instead (e.g. during play)."""
-        summary, mons, move_states, mega = self.encode(b)
+        options instead (e.g. during play). `encoded` (the output of `encode(b)`, possibly with
+        rows repeated) skips the trunk, so the search can score many slot-a choices per position."""
+        summary, mons, move_states, mega = encoded if encoded is not None else self.encode(b)
         out = {"value": self.value(summary).squeeze(-1)}
         for side, prefix in ((0, ""), (1, "opp_")):
             head = self.policy[side]

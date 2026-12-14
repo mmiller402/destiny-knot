@@ -136,7 +136,8 @@ def evaluate(ds: ShardedDataset, tp_net, battle_net, decision_rows, battle_rows,
 def train(dataset_root: Path, out: Path, run_dir: Path, cfg: TrainConfig):
     torch.manual_seed(cfg.seed)
     run_dir.mkdir(parents=True, exist_ok=True)
-    ds = ShardedDataset(dataset_root)
+    print(f"Loading the dataset from {dataset_root} (the first run after a restart can take several minutes)", flush=True)
+    ds = ShardedDataset(dataset_root, progress=True)
     train_split, val_split = ds.split(0), ds.split(1)
     val_decisions = _fixed_subset(val_split.decision_rows, cfg.val_decisions, cfg.seed)
     val_battles = _fixed_subset(val_split.battle_rows, cfg.val_battles, cfg.seed)

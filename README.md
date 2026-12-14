@@ -1,12 +1,12 @@
 # Destiny Knot
 
 A Pokemon VGC (doubles) AI for Pokemon Showdown, trained on Showdown replays of Pokemon Champions
-Reg M-A / M-B / M-C best-of-3 games with open team sheets. Search (MCTS) on top of the trained
-networks is planned.
+Reg M-A / M-B / M-C best-of-3 games with open team sheets, plus a one-turn search in Pokemon
+Showdown's own simulator on top of the trained networks.
 
 | Doc | Contents |
 |---|---|
-| [MODELS.md](MODELS.md) | Network architecture, losses, how the models will be used |
+| [MODELS.md](MODELS.md) | Network architecture, losses, search |
 | [DATASET.md](DATASET.md) | Replay scraping, conversion, the sharded NumPy dataset |
 | [FEATURE_TABLES.md](FEATURE_TABLES.md) | Numeric item / ability / effect / condition features |
 
@@ -69,14 +69,16 @@ in Reg M-C best-of-3 (`gen9championsvgc2026regmcbo3`) until you stop it with Ctr
 team in `teams/` as a Showdown export (Stat Points go in the EVs line, 0-32 each, 66 total); any legal
 team works.
 
-At the start of each turn the bot **searches**: it plays its top candidate moves against the
-opponent's likely replies for one turn in Pokemon Showdown's own simulator (several random seeds,
-several guesses of the opponent's unrevealed Pokemon), scores the results with the model, and samples
-from the resulting mixed strategy (see MODELS.md, "Search"). The simulator copy in `showdown-server/`
-must be built (`node build`) even when playing on the official server. Search options:
-`--search-time` (seconds per turn, default 10), `--sim-workers` (simulator processes, default 8),
-`--no-search` (sample from the model alone). Team preview and forced switches always sample from the
-model.
+At the start of each turn, and when it has to replace a fainted Pokemon, the bot **searches** in
+Pokemon Showdown's own simulator, trying its top candidate moves against the opponent's likely
+replies for one turn (several random seeds, several guesses of the opponent's unrevealed Pokemon),
+scoring the results with the model and solving the resulting payoff table; it then samples its move
+from the solved strategy (see MODELS.md, "Search"). This usually takes 0.5-3 s.
+
+The simulator copy in `showdown-server/` must be built (`node build`) even when playing on the
+official server. Other search options: `--search-time` (seconds per decision, default 10),
+`--sim-workers` (simulator processes, default 8), `--no-search` (sample from the model alone). Team
+preview and mid-turn switches (U-turn, Eject Button) always sample from the model.
 
 ### Local server (testing)
 
@@ -112,6 +114,23 @@ python play.py --server showdown --team ../../teams/test_team.txt --opponents gi
 An untrained checkpoint is refused on the official server unless `--allow-untrained` is given.
 Other options: `--checkpoint`, `--games N`, `--rating` (own rating fed to the models, default 1600),
 `--seed`, `--log-level`.
+
+## Comparing bot settings (arena)
+
+`src/python/arena.py` plays two configurations against each other in best-of-3 sets on the local
+server (start it first, as above) and reports set and game records from side A's point of view:
+
+```bash
+cd src/python
+python arena.py --a matrix --b none --sets 20
+python arena.py --a matrix --b matrix --a-time 10 --b-time 3 --teams ../../teams/test_team.txt ../../teams/other.txt
+```
+
+- `--a` / `--b`: each side searches (`matrix`) or plays from the model alone (`none`); `--a-checkpoint` /
+  `--b-checkpoint` to compare models; `--search-time` (or `--a-time` / `--b-time`).
+- `--teams`: one file for mirror matches, or two to swap teams between the sides every set.
+- Each side runs in its own process with `--workers` simulator processes (default 4).
+- A set takes about 3-5 minutes at 10 s per decision.
 
 ## Viewing the networks
 

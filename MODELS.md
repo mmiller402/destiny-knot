@@ -6,8 +6,8 @@ Two PyTorch networks share one set of entity encoders:
 - **Battle network**: picks an action for each active Pokemon, estimates win chance, predicts the
   opponent's actions, and guesses which unrevealed opponent Pokemon were brought.
 
-Both are trained first by imitating human play from the replay dataset (DATASET.md), then used as
-the policy prior and value estimate for Monte Carlo tree search (MCTS), AlphaZero-style.
+Both are trained by imitating human play from the replay dataset (DATASET.md), then used as the
+policy prior and value estimate for search in Showdown's simulator (see "Search").
 
 ## Decisions
 
@@ -99,7 +99,7 @@ Target vector = trunk output of the Pokemon in that position (ally or opponent a
 - **Opponent policy**: same option construction from the opponent's side, predicting the opponent's
   actions this turn from the POV player's information.
 - **Belief**: for each opponent Pokemon not yet revealed, P(brought), used to fill in hidden
-  information before MCTS searches.
+  information before searching.
 
 ## Losses
 
@@ -116,34 +116,58 @@ Forfeits need no special case: `battle_won` is already 0 for the player who forf
 
 ## Search
 
-Stage 1 (implemented, `src/python/search.py`): a one-turn matrix search at every start-of-turn
-decision. Team preview and forced switches still sample from the networks.
+A one-turn matrix search (`MatrixSearch` in `src/python/search.py`) runs at every start-of-turn
+decision and every end-of-turn replacement (a fainted Pokemon being replaced). Team preview,
+mid-turn switches (U-turn, Eject Button) and turns with Recharge / Struggle still sample from the
+networks. Every pair of our top joint actions and the opponent's is played for one turn with
+several random seeds; the positions are scored by the value head and each world's payoff table is
+solved for a mixed strategy.
 
 | Choice | Setting |
 |---|---|
 | Engine | Pokemon Showdown's simulator (`champions` mod) in Node worker processes, `src/node/sim_worker.js` (~620 doubles turns/s per process; a battle is copied in ~1.2 ms) |
-| Candidates | Top 8 joint actions per side from the policy heads: P(a) x P(b given a), slot b masked so the two slots can't switch to the same Pokemon or both Mega Evolve |
 | Hidden back Pokemon | Up to 4 worlds sampled from the belief head (revealed Pokemon always included) |
 | Hidden Stat Points | `heuristic_spread`: 32 in the nature's raised stat, 32 in Speed (base 80+) or HP, 2 in HP |
+| Legal options | Read from the simulator's own request for each side (`side_options`): usable moves and their targets, Mega Evolution, switches unless trapped, replacements. Ours are also checked against the live request |
+| Candidates | Top 8 joint actions per side from the policy heads: P(a) x P(b given a) over the top 6 slot-a options; slot b can't switch to the same Pokemon, Mega Evolve as well, or pass when both slots must be replaced and a Pokemon is left |
+| Evaluation | A simulated position is fed into a copy of the live poke-env battle (`after_turn`) and encoded exactly as in training; the value head scores it (a finished battle scores 1 / 0). Positions are evaluated in batches; slot b's policy reuses the trunk encoding from the first pass |
 | Chance | 3 random seeds per action pair (damage rolls, crits, accuracy, secondary effects) |
-| Evaluation | The position after the simulated turn is fed into a copy of the live poke-env battle and scored by the value head (a finished battle scores 1 / 0), so it is encoded exactly as in training |
-| Solving | Each world's payoff table is solved by regret matching; strategies are averaged over worlds and our joint action is sampled from the result |
-| Budget | 10 s per decision (`--search-time`); typical searches take 0.5-3 s with 8 workers |
+| Solving | Each world's payoff table is solved by regret matching (2,000 iterations); the opponent's candidates the simulator rejects in a world are dropped from its table |
+| Choosing | Strategies are summed by joint action over worlds, and our joint action is sampled from the result |
+| Budget | At most 10 s per decision (`--search-time`); usually 0.5-3 s, since it stops when every world's table is done |
+
+Simulator details: a seed the simulator can't play (a crash) is left out of its cell. The built
+battle starts with an empty log, and every copy gets a fresh one (Showdown's `Battle.fromJSON` reuses the snapshot's log array; without this, copies
+appended to one shared log until Showdown's 1,000-line guard stopped them).
 
 How a world is built: a fresh simulator battle with our exact team (from the team file) and the
 opponent's open team sheet, active Pokemon first, then HP, status (with counters), boosts, items,
 abilities, PP, Mega Evolution, volatile effects (Taunt, Encore, Substitute, Perish Song, ...), side
-conditions, weather, terrain and field effects are set to the observed values. Checked against 256
-live decisions on a local server: our HP, species / Mega forms, opponent HP % and usable moves all
-matched (0 mismatches).
+conditions, weather, terrain and field effects are set to the observed values; Pokemon that
+already fainted are taken off Showdown's count of Pokemon left, so a simulated line that knocks out
+the last ones ends the battle (without this, Showdown never ended such lines). For a replacement
+decision every fainted active Pokemon with a healthy teammate is flagged to switch, mid-turn, as in
+a real battle. Checked against 256 live decisions on a local server: our HP, species / Mega forms,
+opponent HP % and usable moves all matched (0 mismatches).
 
-With a hand-written HP-difference evaluation in place of the value head, the search won 14 of 14
-best-of-3 sets (28 of 29 games) against a random-move player, versus 63% of games for the untrained
-model alone. With the untrained value head every position scores ~0.5, so real strength needs a
-trained checkpoint.
+With a hand-written HP-difference evaluation in place of the value head, the matrix search won
+14 of 14 best-of-3 sets (28 of 29 games) against a random-move player, versus 63% of games for the
+untrained model alone.
 
-Next stages: deeper search (decoupled PUCT MCTS, 2-3 turns), searching forced switches and team
-preview, and reusing simulator battles between turns.
+Against the same trained model without search (`arena.py`, 20 best-of-3 sets at 10 s per
+decision, teams swapping sides every set), the matrix search won 13 of 20 sets and 32 of 52 games
+(62%, 95% interval 48-74%), measured before the Pokemon-left fix above.
+
+Tried and removed: a decoupled-PUCT MCTS 3 turns deep (~1,700 simulations per 10 s decision,
+one tree per simulator worker). Against the matrix search (after the fix, same setup) it drew
+10-10 in sets and 22-24 in games (MCTS 48%, 95% interval 34-62%) while always using the full 10 s,
+so the matrix search was kept. The teams decided almost every set (the side with
+`teams/test_team.txt` won 19 of 20), so this run could not separate the two.
+
+Comparing settings: `src/python/arena.py` plays two configurations against each other in
+best-of-3 sets on the local server (see README).
+
+Not searched yet: team preview.
 
 ## Dataset support (done, see DATASET.md)
 
@@ -161,6 +185,10 @@ preview, and reusing simulator battles between turns.
 | `src/python/model_data.py` | `ShardedDataset`: split rows, normalized batches (`battle_batch`, `team_preview_batch`), label sets for full / partial labels, belief labels; `feature_tables` (normalized feature matrices) |
 | `src/python/models.py` | `ModelConfig`, `EntityEncoders`, `TeamPreviewNet`, `BattleNet`, `build_models` |
 | `src/python/losses.py` | `battle_losses`, `team_preview_losses`, `total` |
+| `src/python/search.py` | `SearchConfig`, `MatrixSearch`; worlds (`sample_worlds`, `build_world`), options from simulator requests (`side_options`), the batched `Evaluator`, `after_turn` |
+| `src/python/simulator.py` | `SimPool` / `SimWorker`: the Node simulator processes |
+| `src/node/sim_worker.js` | Showdown simulator behind a JSON-lines protocol: `build`, `step`, `drop` |
+| `src/python/arena.py` | Plays two bot configurations against each other on the local server |
 
 Implementation notes:
 - Content tokens go through a LayerNorm before the (small-initialized) side / token-type embeddings

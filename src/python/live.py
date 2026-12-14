@@ -125,14 +125,16 @@ def battle_batch(model: LoadedModel, battle: DoubleBattle, ctx: BattleContext, r
 
 def battle_arrays_for(
     model: LoadedModel, battle: DoubleBattle, ctx: BattleContext, ratings: dict, own_legal,
-    decision_type: str | None = None,
+    decision_type: str | None = None, opp_legal=None,
 ) -> dict[str, np.ndarray]:
     """One row of battle-network inputs as NumPy arrays (concatenate rows to batch positions).
-    `decision_type` defaults to what the battle's current request says."""
+    `decision_type` defaults to what the battle's current request says; `opp_legal` (the opponent's
+    per-slot masks) defaults to the mask rebuilt from what the player knows."""
     encoder = Encoder(model.vocabs)
     shard = _battle_shard(encoder, _record(battle, ctx, ratings))
     decision_type = decision_type or ("force_switch" if any(battle.force_switch) else "turn")
-    opp_legal = [legal_mask_turn(battle, pos, ctx, own=False) for pos in (0, 1)]
+    if opp_legal is None:
+        opp_legal = [legal_mask_turn(battle, pos, ctx, own=False) for pos in (0, 1)]
     decision = {
         "state": embed_state(battle, ctx, decision_type),
         "actions": [_placeholder_action(m) for m in own_legal],
@@ -172,10 +174,11 @@ def request_legal_masks(battle: DoubleBattle, ctx: BattleContext) -> tuple[list[
                     mask[move_action_index(sheet_moves.index(move.id), target, False)] = 1
                     if mega:
                         mask[move_action_index(sheet_moves.index(move.id), target, True)] = 1
-        if sum(mask) == 0 and forced_order is None:
-            mask[0] = 1
+        only_forced = sum(mask) == 0 and forced_order is not None
+        if sum(mask) == 0:
+            mask[0] = 1  # (a forced slot's mask is "pass", so the model still sees a legal option)
         masks.append(mask)
-        forced.append(forced_order if sum(mask) == 0 else None)
+        forced.append(forced_order if only_forced else None)
     return masks, forced
 
 
