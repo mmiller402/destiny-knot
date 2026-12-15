@@ -97,6 +97,13 @@ function patchPokemon(battle, side, pokemon, spec, foes) {
 	(spec.pp || []).forEach((pp, i) => {
 		if (pp !== null && pokemon.moveSlots[i]) pokemon.moveSlots[i].pp = Math.max(0, Math.min(pp, pokemon.moveSlots[i].maxpp));
 	});
+	pokemon.timesAttacked = spec.times_attacked || 0;  // Rage Fist
+	if (pokemon.isActive && !pokemon.fainted && pokemon.ability === 'supremeoverlord') {
+		// Supreme Overlord counts the fainted teammates when its Pokemon switches in, not as the world is built
+		const fallen = Math.min(spec.fallen || 0, 5);
+		if (fallen) pokemon.abilityState.fallen = fallen;
+		else delete pokemon.abilityState.fallen;
+	}
 	pokemon.activeTurns = spec.first_turn ? 0 : 1;
 	pokemon.activeMoveActions = spec.first_turn ? 0 : 1;
 	if (pokemon.isActive && !pokemon.fainted) addVolatiles(battle, pokemon, spec, foes);
@@ -116,6 +123,8 @@ function patchSide(battle, side, spec) {
 	// Showdown counts Pokemon left only as they faint in battle, and ends the battle when a side's
 	// count reaches 0: Pokemon that fainted before the position was built must be taken off
 	side.pokemonLeft = side.pokemon.filter(p => !p.fainted).length;
+	// Last Respects and Supreme Overlord (on switching in) read how many of the side's Pokemon have fainted
+	side.totalFainted = side.pokemon.filter(p => p.fainted).length;
 	if (spec.mega_used) for (const pokemon of side.pokemon) pokemon.canMegaEvo = false;
 }
 

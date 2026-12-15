@@ -16,6 +16,8 @@ Pieces:
 - Evaluation: a simulated position is fed into a copy of the live poke-env battle (`after_turn`)
   and encoded exactly as in training; a finished battle scores 1 / 0.
 - Our joint action is sampled from the solved mixed strategies, summed over worlds.
+- Time: after a first pass, the rest of the time budget goes half to drawing more worlds and half
+  to more seeds for the cells that decide each world's game, until the deadline.
 
 Anything that fails falls back to sampling from the model alone, so the bot never times out.
 """
@@ -70,12 +72,14 @@ STAT_NAMES = {"hp": "hp", "atk": "atk", "def": "def", "spa": "spa", "spd": "spd"
 
 @dataclass
 class SearchConfig:
-    time_budget: float = 10.0  # seconds per decision
+    time_budget: float = 30.0  # seconds per decision (most: play.py lowers it as Showdown's timer runs down)
     own_candidates: int = 8  # joint actions kept per side at each position
     opp_candidates: int = 8
     slot_a_candidates: int = 6  # slot-a options expanded when building joint actions
-    worlds: int = 4  # samples of the opponent's unrevealed Pokemon
-    seeds: int = 3  # random seeds per action pair
+    worlds: int = 4  # worlds drawn for the first pass (more are drawn while time remains)
+    seeds: int = 3  # random seeds per action pair per pass (more are added to the deciding cells while time remains)
+    refine_threshold: float = 0.05  # options with at least this weight get more seeds ...
+    refine_top: int = 3  # ... and so do each side's this many heaviest options
     solver_iterations: int = 2000  # regret-matching iterations
     opponent_spreads: str = "table"  # "table" (ladder spreads, spreads.py) or "formula" (heuristic_spread only)
 
@@ -145,10 +149,16 @@ def _mon_spec(mon: Pokemon, sheet_moves: list[str], ctx: BattleContext, own: boo
         "sleep_turns_left": max(1, 2 - mon.status_counter),
         "boosts": dict(mon.boosts),
         "item": mon.item or "",
-        "ability": to_id_str(getattr(mon, "temporary_ability", None) or mon.ability or ""),
+        # After a Mega Evolution the simulator sets the Mega's ability itself (poke-env can get it wrong,
+        # e.g. Garchomp-Mega-Z as Garchomp-Mega); only an ability changed since (Skill Swap...) is passed
+        "ability": to_id_str(getattr(mon, "temporary_ability", None) or ("" if id(mon) in ctx.mega_evolved else mon.ability) or ""),
         "pp": [current_pp(mon.moves[m]) if m in mon.moves else None for m in sheet_moves],
         "first_turn": mon.first_turn,
-        "mega": "mega" in to_id_str(mon.species) and to_id_str(mon.species) != to_id_str(mon.base_species),
+        # (an opponent's Mega Evolution keeps poke-env's base species name: the tracker records it)
+        "mega": id(mon) in ctx.mega_evolved
+        or ("mega" in to_id_str(mon.species) and to_id_str(mon.species) != to_id_str(mon.base_species)),
+        "fallen": ctx.fallen_at_entry.get(id(mon), 0),
+        "times_attacked": ctx.times_hit.get(id(mon), 0),
         "volatiles": volatiles,
         "protect_counter": mon.protect_counter,
         "last_move": ctx.last_move.get(id(mon)),
@@ -510,6 +520,10 @@ def after_turn(battle: DoubleBattle, ctx: BattleContext, lines: list[str]) -> tu
     ctx_copy.opp_mons = [memo.get(id(m), m) for m in ctx.opp_mons]
     ctx_copy.last_move = {id(memo[k]): v for k, v in ctx.last_move.items() if k in memo}
     ctx_copy.disabled_move = {id(memo[k]): v for k, v in ctx.disabled_move.items() if k in memo}
+    ctx_copy.mega_evolved = {id(memo[k]) for k in ctx.mega_evolved if k in memo}
+    ctx_copy.fainted = dict(ctx.fainted)
+    ctx_copy.fallen_at_entry = {id(memo[k]): v for k, v in ctx.fallen_at_entry.items() if k in memo}
+    ctx_copy.times_hit = {id(memo[k]): v for k, v in ctx.times_hit.items() if k in memo}
     matched: set[str] = set()
     for line in lines:
         parts = line.split("|")
@@ -553,12 +567,12 @@ def hp_changes(before: DoubleBattle, after: DoubleBattle) -> tuple[list, list]:
     return sides[0], sides[1]
 
 
-def solve_matrix(payoff: np.ndarray, iterations: int) -> np.ndarray:
-    """Our mixed strategy for a zero-sum matrix game (we maximize `payoff`, rows are ours), by
-    regret matching for both players; returns our average strategy."""
+def solve_matrix_both(payoff: np.ndarray, iterations: int) -> tuple[np.ndarray, np.ndarray]:
+    """Both players' mixed strategies for a zero-sum matrix game (we maximize `payoff`, rows are
+    ours), by regret matching for both players: the average strategies (ours, theirs)."""
     n, m = payoff.shape
     regret_row, regret_col = np.zeros(n), np.zeros(m)
-    total_row = np.zeros(n)
+    total_row, total_col = np.zeros(n), np.zeros(m)
     for _ in range(iterations):
         x = np.maximum(regret_row, 0)
         x = x / x.sum() if x.sum() > 0 else np.full(n, 1 / n)
@@ -569,7 +583,20 @@ def solve_matrix(payoff: np.ndarray, iterations: int) -> np.ndarray:
         regret_row += row_values - x @ row_values
         regret_col += col_values - y @ col_values
         total_row += x
-    return total_row / total_row.sum()
+        total_col += y
+    return total_row / total_row.sum(), total_col / total_col.sum()
+
+
+def solve_matrix(payoff: np.ndarray, iterations: int) -> np.ndarray:
+    """Our mixed strategy (see `solve_matrix_both`)."""
+    return solve_matrix_both(payoff, iterations)[0]
+
+
+def important(strategy: np.ndarray, threshold: float, top: int) -> list[int]:
+    """Indices worth refining: weight at least `threshold`, plus the `top` heaviest (so that a
+    close runner-up can still overtake a pure strategy)."""
+    order = [int(i) for i in np.argsort(-strategy)]
+    return sorted(set(order[:top]) | {i for i in order if strategy[i] >= threshold})
 
 
 # ---------------------------------------------------------------------------
@@ -577,9 +604,29 @@ def solve_matrix(payoff: np.ndarray, iterations: int) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class WorldState:
+    """One distinct world and everything simulated in it so far."""
+
+    brought: tuple[int, ...]
+    spreads: dict[int, dict]
+    world: World
+    ev: Evaluation
+    sums: np.ndarray  # [our candidates, their candidates] summed win probability
+    counts: np.ndarray  # simulated turns per cell
+    outcomes: dict  # (i, j) -> each simulated turn's [win probability, our HP changes, their HP changes]
+    weight: int = 1  # how many of the drawn worlds were this one
+
+
 class MatrixSearch:
     """One-turn search: every (our candidate, their candidate) pair is played for one turn with
-    several seeds in each world; each world's payoff table is solved and the strategies averaged."""
+    several random seeds in each world; each world's payoff table is solved and the strategies are
+    averaged over the worlds, weighted by how often each was drawn.
+
+    It uses all of its time: after a first pass (`cfg.worlds` worlds, `cfg.seeds` seeds per pair),
+    it alternates, sharing the remaining time equally, between drawing more worlds and adding seeds
+    to the cells that decide each world's game (our and their options with at least
+    `cfg.refine_threshold` weight, or among the `cfg.refine_top` heaviest)."""
 
     def __init__(self, model: LoadedModel, pool: SimPool, team_sets: list, fmt: str, cfg: SearchConfig | None = None,
                  rng: np.random.Generator | None = None, value_fn=None):  # fmt: skip
@@ -596,17 +643,15 @@ class MatrixSearch:
     def _seed(self) -> list[int]:
         return [int(x) for x in self.rng.integers(1, 2**16, 4)]
 
-    def _worlds(self, ctx: BattleContext, batch: dict) -> list[tuple[tuple[int, ...], dict[int, dict]]]:
-        """Worlds as (brought opponent slots, Stat Points per slot). When some opponent Pokemon's
-        spreads are sampled from the table, the back-line samples are repeated up to `cfg.worlds`
-        worlds, so that the search averages over several spreads."""
-        with torch.no_grad():
-            belief = torch.sigmoid(self.model.battle(batch)["belief"][0]).numpy()
-        brought = sample_worlds(ctx, belief, self.cfg.worlds, self.rng)
-        sampled = any(self.spreads.entry(ctx.opp_sheet[s - 1]) is not None for b in brought for s in b)
-        if sampled:
-            brought = [brought[k % len(brought)] for k in range(self.cfg.worlds)]
-        return [(b, {s: self.spreads.sample(ctx.opp_sheet[s - 1], self.rng) for s in b}) for b in brought]
+    def _draw(self, ctx: BattleContext, belief: np.ndarray) -> tuple[tuple[int, ...], dict[int, dict]]:
+        """One world: the opponent's brought slots drawn from the belief head, and each one's Stat
+        Points drawn from the spread table (the formula when there's no data)."""
+        brought = sample_worlds(ctx, belief, 1, self.rng)[0]
+        return brought, {s: self.spreads.sample(ctx.opp_sheet[s - 1], self.rng) for s in brought}
+
+    @staticmethod
+    def _key(brought, spreads) -> tuple:
+        return brought, tuple((slot, tuple(spreads[slot][s] for s in STATS)) for slot in sorted(spreads))
 
     def _root(self, battle: DoubleBattle, ctx: BattleContext, reply: dict, live_masks, tools) -> Position:
         """The root position of a built world, with both sides' exact options from the simulator
@@ -622,91 +667,216 @@ class MatrixSearch:
         decision_type = "force_switch" if any(battle.force_switch) else "turn"
         return Position(battle, ctx, decision_type, own, theirs)
 
-    def close(self):
-        self.executor.shutdown(wait=False)
-
-    def choose(self, battle: DoubleBattle, ctx: BattleContext, batch: dict, ratings: dict, live_masks) -> tuple[tuple[int, int], dict]:
-        """Our joint action (option index per slot) and a summary for logging. The summary's
-        "detail" holds everything the search looked at, for the decision log: per world the
-        opponent's assumed back line and Stat Points, both sides' candidates with their priors, the
-        payoff table and our solved strategy; and the final mix over our joint actions."""
-        started = time.time()
-        deadline = started + self.cfg.time_budget
-        evaluator = Evaluator(self.model, self.cfg, ratings, self.value_fn)
-        tools = (SideTools(ctx, own=True), SideTools(ctx, own=False))
+    def _open(self, battle, ctx, draws, live_masks, tools, evaluator) -> list[WorldState]:
+        """Builds the given worlds in the simulator and evaluates their roots (in parallel)."""
         request = "switch" if any(battle.force_switch) else None
-        plans = self._worlds(ctx, batch)
-        worlds = [build_world(battle, ctx, self.team_sets, brought, self.format, request, spreads)
-                  for brought, spreads in plans]
+        worlds = [build_world(battle, ctx, self.team_sets, b, self.format, request, sp) for b, sp in draws]
         sid = next(self.counter)
 
         def build(k: int):
-            return self.pool.worker(k).call("build", key=f"r{sid}", spec=worlds[k].spec)
+            worker = self.pool.worker(k)
+            try:
+                return worker.call("build", key=f"r{sid}", spec=worlds[k].spec)
+            finally:
+                worker.call("drop", key=f"r{sid}")
 
         replies = list(self.executor.map(build, range(len(worlds))))
-        for k in range(len(worlds)):
-            self.pool.worker(k).call("drop", key=f"r{sid}")
         roots = [self._root(battle, ctx, reply, live_masks, tools) for reply in replies]
-        root_evals = evaluator(roots)
-        if all(len(e.own) <= 1 for e in root_evals):
-            joint = root_evals[0].own[0][0]
+        evals = evaluator(roots)
+        return [WorldState(b, sp, w, ev, np.zeros((len(ev.own), len(ev.opp))), np.zeros((len(ev.own), len(ev.opp))), {})
+                for (b, sp), w, ev in zip(draws, worlds, evals)]  # fmt: skip
+
+    def close(self):
+        self.executor.shutdown(wait=False)
+
+    def choose(self, battle: DoubleBattle, ctx: BattleContext, batch: dict, ratings: dict, live_masks,
+               deadline=None) -> tuple[tuple[int, int], dict]:  # fmt: skip
+        """Our joint action (option index per slot) and a summary for logging. `deadline()` gives
+        the time (time.time()) to finish by, and may change while searching (e.g. when Showdown's
+        timer message arrives); default `cfg.time_budget` seconds from now. The summary's "detail"
+        holds everything the search looked at, for the decision log: per distinct world its weight,
+        the opponent's assumed back line and Stat Points, both sides' candidates with their priors,
+        the payoff table, our solved strategy and every simulated turn; and the final mix."""
+        started = time.time()
+        if deadline is None:
+            fixed = started + self.cfg.time_budget
+            deadline = lambda: fixed  # noqa: E731
+        evaluator = Evaluator(self.model, self.cfg, ratings, self.value_fn)
+        tools = (SideTools(ctx, own=True), SideTools(ctx, own=False))
+        with torch.no_grad():
+            belief = torch.sigmoid(self.model.battle(batch)["belief"][0]).numpy()
+
+        # First pass: cfg.worlds drawn worlds (repeats count as extra weight)
+        draws, drawn = [], {}
+        for _ in range(self.cfg.worlds):
+            b, sp = self._draw(ctx, belief)
+            key = self._key(b, sp)
+            if key not in drawn:
+                draws.append((b, sp))
+            drawn[key] = drawn.get(key, 0) + 1
+        states = self._open(battle, ctx, draws, live_masks, tools, evaluator)
+        index: dict[tuple, WorldState] = {}
+        for st in states:
+            key = self._key(st.brought, st.spreads)
+            st.weight = drawn[key]
+            index[key] = st
+        if all(len(st.ev.own) <= 1 for st in states):
+            joint = states[0].ev.own[0][0]
             return joint, {"reason": "single candidate", "detail": {"worlds": [], "mix": [[list(joint), 1.0, None]]}}
 
-        mass: dict[tuple[int, int], float] = {}
-        values: dict[tuple[int, int], list[float]] = {}
-        searched, world_details = 0, []
-        for (brought, spreads), world, root, ev in zip(plans, worlds, roots, root_evals):
-            if time.time() > deadline and searched:
+        simulations, worlds_drawn = 0, self.cfg.worlds
+        per_sim = None  # seconds per simulated turn, measured
+        searched = []
+        for st in states:
+            if time.time() > deadline() and searched:
                 break
-            table = self._world_table(battle, ctx, world, ev, root, evaluator, deadline)
+            t0 = time.time()
+            n = self._simulate(battle, ctx, st, self._all_cells(st), self.cfg.seeds, evaluator, deadline())
+            if n:
+                per_sim = (time.time() - t0) / n
+                simulations += n
+                searched.append(st)
+        states = searched
+
+        # Then: more worlds and more seeds, half the remaining time each, until the deadline
+        spent = {"worlds": 0.0, "seeds": 0.0}
+        rounds = {"worlds": 0, "seeds": 0}
+        repeats_in_a_row, failures, worlds_left, turn = 0, 0, True, 0
+        while states and per_sim is not None:
+            order = ["worlds", "seeds"] if worlds_left and spent["worlds"] <= spent["seeds"] else ["seeds", "worlds"]
+            did = False
+            for kind in order:
+                if kind == "worlds" and worlds_left:
+                    cost = per_sim * len(states[0].ev.own) * len(states[0].ev.opp) * self.cfg.seeds + 0.3
+                    if deadline() - time.time() < cost * 1.2:
+                        continue
+                    t0 = time.time()
+                    b, sp = self._draw(ctx, belief)
+                    worlds_drawn += 1
+                    key = self._key(b, sp)
+                    if key in index:  # drawn before: it just counts for more
+                        index[key].weight += 1
+                        repeats_in_a_row += 1
+                        worlds_left = repeats_in_a_row < 20  # every likely world has been drawn
+                        did = True
+                        break
+                    repeats_in_a_row = 0
+                    try:
+                        st = self._open(battle, ctx, [(b, sp)], live_masks, tools, evaluator)[0]
+                    except SimulatorError:
+                        failures += 1
+                        worlds_left = failures < 3
+                        continue
+                    n = self._simulate(battle, ctx, st, self._all_cells(st), self.cfg.seeds, evaluator, deadline())
+                    index[key] = st
+                    if n:
+                        states.append(st)
+                        simulations += n
+                    spent["worlds"] += time.time() - t0
+                    rounds["worlds"] += 1
+                    did = True
+                    break
+                if kind == "seeds":
+                    st = sorted(states, key=lambda s: -s.weight)[turn % len(states)]
+                    cells = self._important_cells(st)
+                    if not cells or deadline() - time.time() < (per_sim * len(cells) * self.cfg.seeds + 0.1) * 1.2:
+                        continue
+                    t0 = time.time()
+                    simulations += self._simulate(battle, ctx, st, cells, self.cfg.seeds, evaluator, deadline())
+                    spent["seeds"] += time.time() - t0
+                    rounds["seeds"] += 1
+                    turn += 1
+                    did = True
+                    break
+            if not did:
+                break
+
+        # Final strategies, averaged over the distinct worlds by weight
+        mass: dict[tuple[int, int], float] = {}
+        values: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        world_details, total_weight = [], 0
+        for st in sorted(states, key=lambda s: -s.weight):
+            table = self._table(st)
             if table is None:
                 continue
-            payoff, columns, outcomes = table
+            payoff, columns = table
             strategy = solve_matrix(payoff, self.cfg.solver_iterations)
             world_details.append({
-                "value": round(float(ev.value), 6),
-                "opp_brought": list(brought),
-                "opp_spreads": {slot: [spread[s] for s in STATS] for slot, spread in spreads.items()},
-                "own": [[list(joint), round(prior, 4)] for joint, prior, _ in ev.own],
-                "opp": [[list(ev.opp[j][0]), round(ev.opp[j][1], 4)] for j in columns],
+                "weight": st.weight,
+                "value": round(float(st.ev.value), 6),
+                "opp_brought": list(st.brought),
+                "opp_spreads": {slot: [spread[s] for s in STATS] for slot, spread in st.spreads.items()},
+                "own": [[list(joint), round(prior, 4)] for joint, prior, _ in st.ev.own],
+                "opp": [[list(st.ev.opp[j][0]), round(st.ev.opp[j][1], 4)] for j in columns],
                 "payoff": np.round(payoff, 6).tolist(),
                 "strategy": np.round(strategy, 4).tolist(),
-                "outcomes": outcomes,
+                "outcomes": [[st.outcomes.get((i, j), []) for j in columns] for i in range(len(st.ev.own))],
             })  # fmt: skip
-            for i, (joint, _, _) in enumerate(ev.own):
-                mass[joint] = mass.get(joint, 0.0) + float(strategy[i])
-                values.setdefault(joint, []).append(float(payoff[i].mean()))
-            searched += 1
+            for i, (joint, _, _) in enumerate(st.ev.own):
+                mass[joint] = mass.get(joint, 0.0) + st.weight * float(strategy[i])
+                values.setdefault(joint, []).append((st.weight, float(payoff[i].mean())))
+            total_weight += st.weight
         if not mass:
             raise SimulatorError("no world could be searched")
         joints = list(mass)
         p = np.array([mass[j] for j in joints])
         pick = joints[int(self.rng.choice(len(joints), p=p / p.sum()))]
         ranked = sorted(joints, key=lambda j: -mass[j])
+        mean_value = {j: sum(w * v for w, v in values[j]) / sum(w for w, _ in values[j]) for j in joints}
         summary = {
-            "worlds": searched,
+            "worlds": len(world_details),
+            "worlds_drawn": worlds_drawn,
+            "simulations": simulations,
+            "rounds": rounds,
             "seconds": round(time.time() - started, 2),
-            "top": [(j, round(mass[j] / searched, 3), round(float(np.mean(values[j])), 3)) for j in ranked[:4]],
+            "top": [(j, round(mass[j] / total_weight, 3), round(mean_value[j], 3)) for j in ranked[:4]],
             "detail": {
                 "worlds": world_details,
-                "mix": [[list(j), round(mass[j] / searched, 4), round(float(np.mean(values[j])), 6)] for j in ranked],
+                "mix": [[list(j), round(mass[j] / total_weight, 4), round(mean_value[j], 6)] for j in ranked],
             },
         }  # fmt: skip
         return pick, summary
 
-    def _world_table(self, battle, ctx, world: World, ev: Evaluation, root: Position, evaluator: Evaluator, deadline):
-        """Payoff table [our candidates, their candidates] of mean win probability over seeds, and
-        the indices of their candidates kept (those the simulator rejects in this world are dropped),
-        and per kept cell each seed's [win probability, our HP changes, their HP changes]."""
+    @staticmethod
+    def _all_cells(st: WorldState) -> list[tuple[int, int]]:
+        return [(i, j) for i in range(len(st.ev.own)) for j in range(len(st.ev.opp))]
+
+    def _important_cells(self, st: WorldState) -> list[tuple[int, int]]:
+        """The cells that decide this world's game: our and their options that the current solution
+        plays (or that are close behind)."""
+        table = self._table(st)
+        if table is None:
+            return []
+        payoff, columns = table
+        ours, theirs = solve_matrix_both(payoff, self.cfg.solver_iterations)
+        rows = important(ours, self.cfg.refine_threshold, self.cfg.refine_top)
+        cols = [columns[j] for j in important(theirs, self.cfg.refine_threshold, self.cfg.refine_top)]
+        return [(i, j) for i in rows for j in cols]
+
+    @staticmethod
+    def _table(st: WorldState):
+        """Payoff table [our candidates, their candidates] of mean win probability, and the indices
+        of their candidates kept (those the simulator rejected in this world are dropped)."""
+        seen = st.counts > 0
+        valid_cols = [j for j in range(st.counts.shape[1]) if seen[:, j].all()]
+        if not valid_cols:
+            return None
+        values = np.where(seen, st.sums / np.maximum(st.counts, 1), 0.5)
+        return values[:, valid_cols], valid_cols
+
+    def _simulate(self, battle, ctx, st: WorldState, cells: list[tuple[int, int]], n_seeds: int, evaluator: Evaluator,
+                  deadline: float) -> int:  # fmt: skip
+        """Plays each cell's pair of joint actions for one turn with `n_seeds` fresh seeds (the same
+        seeds for every cell, so cells are compared under the same luck) and adds the results to the
+        world's table. Returns the number of simulated turns that counted."""
         pov, opp = battle.player_role, battle.opponent_role
         pairs = []
-        for i, (_, _, own_choice) in enumerate(ev.own):
-            for j, (_, _, opp_choice) in enumerate(ev.opp):
-                choices = {pov: own_choice, opp: opp_choice}
-                pairs.append((i, j, {role: c for role, c in choices.items() if c is not None}))
-        if not pairs or not ev.opp:
-            return None
-        seeds = [self._seed() for _ in range(self.cfg.seeds)]
+        for i, j in cells:
+            choices = {pov: st.ev.own[i][2], opp: st.ev.opp[j][2]}
+            pairs.append((i, j, {role: c for role, c in choices.items() if c is not None}))
+        if not pairs:
+            return 0
+        seeds = [self._seed() for _ in range(n_seeds)]
         chunks = [pairs[k :: len(self.pool)] for k in range(len(self.pool))]
         key = f"w{next(self.counter)}"
 
@@ -714,7 +884,7 @@ class MatrixSearch:
             if not chunk:
                 return []
             worker = self.pool.worker(worker_index)
-            worker.call("build", key=key, spec=world.spec)
+            worker.call("build", key=key, spec=st.world.spec)
             try:
                 reply = worker.call("step", key=key, pov=pov, choices=[c for _, _, c in chunk], seeds=seeds)
             finally:
@@ -724,11 +894,8 @@ class MatrixSearch:
         futures = [self.executor.submit(run, w, chunk) for w, chunk in enumerate(chunks)]
         results = [r for f in futures for r in f.result(timeout=max(1.0, deadline - time.time() + 5))]
 
-        sums = np.zeros((len(ev.own), len(ev.opp)))
-        counts = np.zeros((len(ev.own), len(ev.opp)))
-        # per cell, each seed's [win probability after the turn, our HP changes, their HP changes]
-        outcomes: dict[tuple[int, int], list] = {}
-        positions, cells = [], []
+        positions, pending = [], []
+        counted = 0
         for i, j, result in results:
             if result.get("crashed"):
                 log.debug("simulator crashed: %s [%s]\n%s", result["error"], result.get("state"), "\n".join(result.get("tail", [])))
@@ -738,21 +905,17 @@ class MatrixSearch:
             changes = hp_changes(battle, battle_after)
             if result["ended"]:
                 value = _outcome_value(result)
-                sums[i, j] += value
-                counts[i, j] += 1
-                outcomes.setdefault((i, j), []).append([round(float(value), 6), *changes])
+                st.sums[i, j] += value
+                st.counts[i, j] += 1
+                st.outcomes.setdefault((i, j), []).append([round(float(value), 6), *changes])
+                counted += 1
                 continue
             decision_type = decision_type_of(result["kinds"], pov, opp)
             positions.append(Position(battle_after, ctx_after, decision_type, None, None, policy=False))
-            cells.append((i, j, changes))
-        for (i, j, changes), e in zip(cells, evaluator(positions)):
-            sums[i, j] += e.value
-            counts[i, j] += 1
-            outcomes.setdefault((i, j), []).append([round(float(e.value), 6), *changes])
-        seen = counts > 0
-        valid_cols = [j for j in range(len(ev.opp)) if seen[:, j].all()]
-        if not valid_cols:
-            return None
-        values = np.where(seen, sums / np.maximum(counts, 1), 0.5)
-        kept = [[outcomes.get((i, j), []) for j in valid_cols] for i in range(len(ev.own))]
-        return values[:, valid_cols], valid_cols, kept
+            pending.append((i, j, changes))
+        for (i, j, changes), e in zip(pending, evaluator(positions)):
+            st.sums[i, j] += e.value
+            st.counts[i, j] += 1
+            st.outcomes.setdefault((i, j), []).append([round(float(e.value), 6), *changes])
+            counted += 1
+        return counted

@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,7 @@ from checkpoint import LoadedModel, load_checkpoint
 from decision_log import DecisionLog, label_search, option_label, position, species_name, top_options
 from search import MatrixSearch, SearchConfig, can_search
 from simulator import SimPool
+from timer import TimeSchedule, TimerState, parse as parse_timer, pokemon_left
 from embed_state import BattleContext
 from live import (
     LiveBattle,
@@ -60,9 +62,14 @@ log = logging.getLogger("destiny_knot")
 class DestinyKnotPlayer(Player):
     def __init__(self, model: LoadedModel, own_rating: float, seed: int | None = None,
                  search_config: SearchConfig | None = None, sim_workers: int = 0, log_dir: Path | None = None,
-                 **kwargs):  # fmt: skip
+                 request_timer: bool = False, **kwargs):  # fmt: skip
         """`log_dir`: write every decision to <log_dir>/decisions.jsonl (see decision_log.py) and
-        each finished battle's replay to <log_dir>/replays/."""
+        each finished battle's replay to <log_dir>/replays/. `request_timer`: turn Showdown's battle
+        timer on in every battle (the search's time then follows it, see timer.py)."""
+        self.request_timer = request_timer
+        self.timers: dict[str, TimerState] = {}  # battle tag -> latest "Time left" from Showdown
+        self.timer_requested: set[str] = set()
+        self.schedule = TimeSchedule(budget=(search_config or SearchConfig()).time_budget)
         self.decisions = DecisionLog(log_dir) if log_dir is not None else None
         url = getattr(kwargs.get("server_configuration"), "websocket_url", "") or ""
         self.server_name = "local" if ("localhost" in url or "127.0.0.1" in url) else "showdown"
@@ -116,7 +123,14 @@ class DestinyKnotPlayer(Player):
                         match_nickname(battle, parts[2], parts[3], matched)
                     except Exception:  # never break message handling
                         log.warning("nickname matching failed for %s", parts, exc_info=True)
+        if self.request_timer and tag.startswith("battle-") and tag not in self.timer_requested:
+            self.timer_requested.add(tag)
+            await self.ps_client.send_message("/timer on", tag)
         for parts in split_messages[1:]:
+            if len(parts) > 2 and parts[1] == "inactive":
+                timer = parse_timer("|".join(parts[2:]))  # the message itself contains "|"
+                if timer is not None:
+                    self.timers[tag] = timer
             if len(parts) > 2 and parts[1] == "error" and battle is not None:
                 # e.g. a move blocked by the opponent's Imprison, which Showdown only reveals when tried:
                 # the choice above was not played, and poke-env chooses again
@@ -182,6 +196,7 @@ class DestinyKnotPlayer(Player):
             return self.choose_random_doubles_move(battle)
 
     def _choose_move(self, battle: DoubleBattle) -> DoubleBattleOrder:
+        started = time.time()
         live = self.live.setdefault(battle.battle_tag, LiveBattle())
         if live.ctx is None:  # e.g. reconnected mid-battle: rebuild what we know
             own = {s: ("yes" if m.revealed or m.active else "unknown") for s, m in enumerate(battle.team.values(), start=1)}
@@ -194,17 +209,26 @@ class DestinyKnotPlayer(Player):
         if self.decisions is not None:
             record = {"battle": battle.battle_tag, "turn": battle.turn,
                       "kind": "replacement" if any(battle.force_switch) else "turn", "position": position(battle)}  # fmt: skip
+        tag = battle.battle_tag
+        deadline = lambda: self.schedule.deadline(started, self.timers.get(tag), pokemon_left(battle))  # noqa: E731
+        timer = self.timers.get(tag)
+        if record is not None and timer is not None:
+            record["timer"] = {"turn_left": timer.turn_left, "total_left": timer.total_left,
+                               "planned": round(deadline() - started, 1)}  # fmt: skip
         if self.search is None:
             how = "model (search off)"
         elif not can_search(battle, forced):
             how = "model (not searched: mid-turn switch or a forced move such as Recharge)"
+        elif deadline() - time.time() < 1.5:
+            how = "model (not searched: too little time left on Showdown's timer)"
         else:
             try:
-                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings, masks)
+                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings, masks, deadline=deadline)
                 detail = summary.pop("detail", None)
                 log.info("%s turn %s: search -> %s %s", battle.battle_tag, battle.turn, (a, b), summary)
                 if record is not None:
                     self._record({**record, "how": "search", "seconds": summary.get("seconds"),
+                                  "effort": {k: summary.get(k) for k in ("worlds", "worlds_drawn", "simulations", "rounds")},
                                   "chosen": [option_label(battle, ctx, True, 0, a), option_label(battle, ctx, True, 1, b)],
                                   "search": label_search(battle, ctx, detail) if detail else None})  # fmt: skip
                 return DoubleBattleOrder(option_order(battle, ctx, 0, a), option_order(battle, ctx, 1, b))
@@ -261,6 +285,7 @@ class DestinyKnotPlayer(Player):
     def _battle_finished_callback(self, battle: AbstractBattle):
         result = "won" if battle.won else "lost" if battle.lost else "tied"
         log.info("%s finished: %s", battle.battle_tag, result)
+        self.timers.pop(battle.battle_tag, None)
         replay = Path(self._save_replays) / f"{self.username} - {battle.battle_tag}.html" if self._save_replays else None
         self._record({"battle": battle.battle_tag, "kind": "result", "result": result, "turns": battle.turn,
                       "replay": str(replay.resolve()) if replay else None})  # fmt: skip
@@ -291,7 +316,7 @@ def main():
     parser.add_argument("--allow-untrained", action="store_true", help="allow an untrained model on the official server")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--no-search", action="store_true", help="play from the model alone (no simulator search)")
-    parser.add_argument("--search-time", type=float, default=SearchConfig.time_budget, help="seconds of search per turn")
+    parser.add_argument("--search-time", type=float, default=SearchConfig.time_budget, help="most seconds of search per decision (less as Showdown's timer runs down)")
     parser.add_argument("--sim-workers", type=int, default=8, help="Showdown simulator processes for the search")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--log-dir", type=Path, default=REPO / "logs" / "play",

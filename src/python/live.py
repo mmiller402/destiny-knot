@@ -64,9 +64,27 @@ def match_nickname(battle: DoubleBattle, identifier: str, details: str, matched_
 
 
 def track_line(battle: DoubleBattle, ctx: BattleContext, parts: list[str]):
-    """Last move used and Disable, which poke-env doesn't record (same rules as the converter)."""
+    """Last move used and Disable, which poke-env doesn't record (same rules as the converter);
+    and, for the search's simulator, Mega Evolution, fainted counts and hits taken."""
+    if len(parts) < 3:
+        return
+    if parts[1] == "faint":
+        role = parts[2][:2]
+        ctx.fainted[role] = ctx.fainted.get(role, 0) + 1
+        return
     if len(parts) < 4:
         return
+    if parts[1] in ("switch", "drag"):
+        ctx.fallen_at_entry[id(battle.get_pokemon(parts[2]))] = ctx.fainted.get(parts[2][:2], 0)
+    elif parts[1] == "-mega":
+        ctx.mega_evolved.add(id(battle.get_pokemon(parts[2])))
+    elif parts[1] == "-damage" and not any(x.startswith("[from]") for x in parts[4:]):
+        # Damage without a source is a move's hit; Showdown counts every hit for Rage Fist
+        if ctx.mover is not None and parts[2] != ctx.mover:
+            target = id(battle.get_pokemon(parts[2]))
+            ctx.times_hit[target] = ctx.times_hit.get(target, 0) + 1
+    if parts[1] == "move":
+        ctx.mover = parts[2]
     if parts[1] == "move" and not any(x.startswith("[from]") for x in parts[5:]):
         ctx.last_move[id(battle.get_pokemon(parts[2]))] = to_id_str(parts[3])
     elif parts[1] == "-start" and len(parts) > 4 and parts[3] == "Disable":

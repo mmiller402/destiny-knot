@@ -92,6 +92,7 @@ def label_search(battle: DoubleBattle, ctx: BattleContext, detail: dict) -> dict
     worlds = []
     for w in detail.get("worlds", []):
         worlds.append({
+            "weight": w.get("weight", 1),
             "value_before": w["value"],
             "opp_back": [species_name(ctx.opp_mons[s - 1]) for s in w["opp_brought"]],
             "opp_stat_points": {species_name(ctx.opp_mons[int(s) - 1]): "/".join(map(str, sp))

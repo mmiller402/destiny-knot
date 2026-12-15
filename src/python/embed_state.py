@@ -238,7 +238,8 @@ def team_sheet_entry(slot: int, mon: Pokemon) -> dict:
 
 class BattleContext:
     """Per-battle info that is fixed once team sheets are known, plus trackers for
-    things poke-env does not record (last move used, Disable)."""
+    things poke-env does not record (last move used, Disable; and, for the search's simulated
+    positions only, Mega Evolution, fainted counts and hits taken)."""
 
     def __init__(self, battle: DoubleBattle, own_brought: dict[int, str]):
         self.own_mons: list[Pokemon] = list(battle.team.values())
@@ -248,6 +249,12 @@ class BattleContext:
         self.own_brought = own_brought  # slot -> "yes" / "no" / "unknown"
         self.last_move: dict[int, str] = {}  # id(mon) -> move id last used since switching in
         self.disabled_move: dict[int, str] = {}  # id(mon) -> disabled move id
+        # For the search's simulator only (not network inputs):
+        self.mega_evolved: set[int] = set()  # id(mon) of Pokemon that Mega Evolved (poke-env keeps the base species)
+        self.fainted: dict[str, int] = {}  # role ("p1" / "p2") -> its Pokemon fainted so far
+        self.fallen_at_entry: dict[int, int] = {}  # id(mon) -> its side's fainted count when it last switched in (Supreme Overlord)
+        self.times_hit: dict[int, int] = {}  # id(mon) -> hits taken from other Pokemon's moves (Rage Fist)
+        self.mover: str | None = None  # the Pokemon whose move is being played out (for counting hits)
 
     def sheet_moves(self, mon: Pokemon, own: bool) -> list[str]:
         mons, sheet = (self.own_mons, self.own_sheet) if own else (self.opp_mons, self.opp_sheet)

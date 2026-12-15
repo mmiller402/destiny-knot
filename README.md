@@ -73,8 +73,11 @@ At the start of each turn, and when it has to replace a fainted Pokemon, the bot
 Pokemon Showdown's own simulator, trying its top candidate moves against the opponent's likely
 replies for one turn (several random seeds, several guesses of the opponent's unrevealed Pokemon
 and of their hidden Stat Points), scoring the results with the model and solving the resulting
-payoff table; it then samples its move from the solved strategy (see MODELS.md, "Search"). This
-usually takes 1-3 s.
+payoff table; it then samples its move from the solved strategy (see MODELS.md, "Search"). It
+uses up to 30 s per decision: after a first pass (1-3 s), it keeps drawing more guesses of the
+opponent's Pokemon and re-simulating the pairs of moves that decide the choice until time is up.
+When Showdown's timer is on, it spends less as the game's time runs down (7 minutes per game in
+VGC), so it never times out.
 
 The opponent's Stat Points are guessed from the spreads used on the Showdown ladder. Build that
 table once, and again each month or when the regulation changes (without it, the bot falls back to
@@ -90,7 +93,8 @@ months combined, default 2), `--min-count` (teams needed per species and nature,
 `--coverage` (share of usage the kept spreads cover, default 0.9).
 
 The simulator copy in `showdown-server/` must be built (`node build`) even when playing on the
-official server. Other search options: `--search-time` (seconds per decision, default 10),
+official server. Other search options: `--search-time` (most seconds per decision, default 30;
+less as Showdown's timer runs down),
 `--sim-workers` (simulator processes, default 8), `--no-search` (sample from the model alone). Team
 preview and mid-turn switches (U-turn, Eject Button) always sample from the model.
 
@@ -172,7 +176,8 @@ replays).
 2. Install [Tampermonkey](https://www.tampermonkey.net/) in your browser, then add
    `src/userscript/destiny-knot-reasoning.user.js` as a new script (Dashboard > Utilities > Import
    from file, or paste it into a new script). It runs on play.pokemonshowdown.com, `*.psim.us`
-   (the local server's client) and replay.pokemonshowdown.com. When Tampermonkey first asks
+   (the local server's client) and replay.pokemonshowdown.com, in both the classic client and the
+   new one (it follows the battle in the focused panel, or in either side panel). When Tampermonkey first asks
    whether the script may connect to 127.0.0.1, allow it.
 3. Click the **DK** tab on the right edge of the page to turn the panel on or off. It's off at
    first and remembered per site; while off it requests nothing. Turn it off before playing the
@@ -226,7 +231,10 @@ python arena.py --a matrix --b matrix --a-time 10 --b-time 3 --teams ../../teams
   different teams and the sides swap them for the second set, so neither configuration keeps the
   better team (use an even `--sets`). One team file gives mirror matches.
 - Each side runs in its own process with `--workers` simulator processes (default 4).
-- A set takes about 1-5 minutes at 10 s per decision.
+- The search uses its whole budget, so a set takes roughly 2-3 games x ~10 decisions x
+  `--search-time` (about 5 minutes at 10 s, 12-15 minutes at 30 s).
+- `--timer` turns Showdown's battle timer on in every battle, as on the ladder, so the search's
+  time follows it.
 - Decision logs and replays go to `logs/arena/<date-time>/a` and `/b` (`--log-dir`,
   `--no-decision-log`); read them with `show_decisions.py` as above (a run's folder shows both sides).
 

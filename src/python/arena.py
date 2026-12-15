@@ -94,7 +94,7 @@ def run_side(side: Side, teams: list[str], args, barrier, results):
         account_configuration=AccountConfiguration(side.username, None), battle_format=args.format,
         team=teams[team_index(len(teams), side.role, 0, args.seed)], server_configuration=LocalhostServerConfiguration,
         accept_open_team_sheet=True, max_concurrent_battles=1, log_level=logging.WARNING,
-        log_dir=args.log_dir / side.role if args.log_dir else None,
+        log_dir=args.log_dir / side.role if args.log_dir else None, request_timer=args.timer,
     )  # fmt: skip
 
     async def main():
@@ -150,6 +150,8 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=None,
                         help="decision logs and replays (default: logs/arena/<date-time>/a and /b)")
     parser.add_argument("--no-decision-log", action="store_true", help="don't write decision logs or replays")
+    parser.add_argument("--timer", action="store_true",
+                        help="turn Showdown's battle timer on (VGC: 7 min per game, 55 s per turn); the search's time follows it")
     args = parser.parse_args()
     if args.no_decision_log:
         args.log_dir = None

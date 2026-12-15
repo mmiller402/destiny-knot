@@ -60,7 +60,16 @@
 		if (W.DK_CONTEXT && W.Replays && W.Replays.battle) {
 			return {server: W.DK_CONTEXT.server, tag: W.DK_CONTEXT.tag, battle: W.Replays.battle, replay: true};
 		}
-		if (W.app && W.app.rooms) {
+		if (W.PS && W.PS.rooms) {  // the new (Preact) client
+			for (const room of [W.PS.room, W.PS.leftPanel, W.PS.rightPanel]) {
+				if (room && room.battle && room.id && room.id.startsWith('battle-')) {
+					const server = W.PS.server && W.PS.server.id === 'showdown' ? 'showdown' : 'local';
+					return {server, tag: room.id, battle: room.battle, replay: false};
+				}
+			}
+			return null;
+		}
+		if (W.app && W.app.rooms) {  // the classic client
 			for (const room of [W.app.curRoom, W.app.curSideRoom]) {
 				if (room && room.battle && room.id && room.id.startsWith('battle-')) {
 					const server = W.Config && W.Config.server && W.Config.server.id === 'showdown' ? 'showdown' : 'local';
@@ -102,7 +111,10 @@
 	const mean = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
 
 	function decisionValue(r) {
-		if (r.search && r.search.worlds && r.search.worlds.length) return mean(r.search.worlds.map(w => w.value_before));
+		if (r.search && r.search.worlds && r.search.worlds.length) {
+			const ws = r.search.worlds, total = ws.reduce((a, w) => a + (w.weight || 1), 0);
+			return ws.reduce((a, w) => a + (w.weight || 1) * w.value_before, 0) / total;
+		}
 		return typeof r.value === 'number' ? r.value : null;
 	}
 
@@ -210,6 +222,10 @@
 		let html = `<h3>Turn ${r.turn}${r.kind === 'replacement' ? ' (replacement)' : ''}</h3>`;
 		html += `<p>Chose <b>${r.chosen.map(esc).join(' &nbsp;|&nbsp; ')}</b></p>`;
 		html += `<p class="dk-muted">${esc(r.how)}${r.seconds != null ? `, ${r.seconds} s` : ''}${decisionValue(r) != null ? `; estimated win chance before the turn ${pct(decisionValue(r))}%` : ''}</p>`;
+		if (r.effort) {
+			html += `<p class="dk-small dk-muted">${r.effort.worlds_drawn} worlds drawn (${r.effort.worlds} different), ${r.effort.simulations} simulated turns` +
+				(r.timer ? `; Showdown timer ${r.timer.turn_left} s this turn, ${r.timer.total_left} s total, ${r.timer.planned} s planned` : '') + '</p>';
+		}
 		if (r.model) {
 			for (const slot of ['a', 'b']) {
 				html += `<p class="dk-small"><b>Network, slot ${slot}:</b> ` + r.model[slot].map(([l, p]) => `${esc(l)} ${(p * 100).toFixed(0)}%`).join(', ') + '</p>';
@@ -227,7 +243,7 @@
 
 		const k = Math.min(ui.world, s.worlds.length - 1);
 		html += '<h3>Worlds</h3><div class="dk-row">' + s.worlds.map((w, i) =>
-			`<button class="dk-tab${i === k ? ' dk-sel' : ''}" data-world="${i}" title="Their back line: ${esc(w.opp_back.join(', '))}">World ${i + 1}</button>`).join('');
+			`<button class="dk-tab${i === k ? ' dk-sel' : ''}" data-world="${i}" title="Their back line: ${esc(w.opp_back.join(', '))}${w.weight > 1 ? `; drawn ${w.weight} times` : ''}">World ${i + 1}${w.weight > 1 ? ` ×${w.weight}` : ''}</button>`).join('');
 		html += `<span class="dk-scale">Colour: <button class="dk-tab${settings.scale === 'relative' ? ' dk-sel' : ''}" data-scale="relative" title="Lightest to darkest = lowest to highest win % in this table">this table</button>` +
 			`<button class="dk-tab${settings.scale === 'absolute' ? ' dk-sel' : ''}" data-scale="absolute" title="Lightest = 0%, darkest = 100%">0-100%</button></span></div>`;
 		return html + renderWorld(s.worlds[k]);
@@ -278,6 +294,9 @@
 	// panel, toggle button, interaction
 
 	function isDark() {
+		const theme = W.PS && W.PS.prefs && W.PS.prefs.theme;  // new client: 'light', 'dark' or 'system'
+		if (theme === 'dark') return true;
+		if (theme === 'system') return window.matchMedia('(prefers-color-scheme: dark)').matches;
 		return document.documentElement.classList.contains('dark') || (document.body && document.body.classList.contains('dark'));
 	}
 

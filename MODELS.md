@@ -126,15 +126,16 @@ solved for a mixed strategy.
 | Choice | Setting |
 |---|---|
 | Engine | Pokemon Showdown's simulator (`champions` mod) in Node worker processes, `src/node/sim_worker.js` (~620 doubles turns/s per process; a battle is copied in ~1.2 ms) |
-| Hidden back Pokemon | Up to 4 worlds sampled from the belief head (revealed Pokemon always included) |
-| Hidden Stat Points | Sampled independently for every opponent Pokemon in every world, in proportion to usage, from the ladder's spreads for its species (its Mega form when it holds the stone) and nature: `data/spreads/<format>.json`, built by `fetch_spreads.py` from Smogon's usage statistics (Reg M-C Bo3, 1630+ rating, newest 2 months; pairs seen on 200+ teams; the most used spreads covering 90% of each pair's usage). Rarer pairs use `heuristic_spread`: 32 in the nature's raised stat, 32 in Speed (base 80+) or HP, 2 in the first of HP / Defense / Special Defense not maxed. When any spread is sampled, the back-line samples are repeated to always make 4 worlds |
+| Hidden back Pokemon | Each world's back line is drawn from the belief head (revealed Pokemon always included); a world drawn again (same back line and Stat Points) isn't searched again but counts twice when the strategies are averaged, so worlds weigh in proportion to how likely they are |
+| Hidden Stat Points | Sampled independently for every opponent Pokemon in every world, in proportion to usage, from the ladder's spreads for its species (its Mega form when it holds the stone) and nature: `data/spreads/<format>.json`, built by `fetch_spreads.py` from Smogon's usage statistics (Reg M-C Bo3, 1630+ rating, newest 2 months; pairs seen on 200+ teams; the most used spreads covering 90% of each pair's usage). Rarer pairs use `heuristic_spread`: 32 in the nature's raised stat, 32 in Speed (base 80+) or HP, 2 in the first of HP / Defense / Special Defense not maxed. |
 | Legal options | Read from the simulator's own request for each side (`side_options`): usable moves and their targets, Mega Evolution, switches unless trapped, replacements. Ours are also checked against the live request |
 | Candidates | Top 8 joint actions per side from the policy heads: P(a) x P(b given a) over the top 6 slot-a options; slot b can't switch to the same Pokemon, Mega Evolve as well, or pass when both slots must be replaced and a Pokemon is left |
 | Evaluation | A simulated position is fed into a copy of the live poke-env battle (`after_turn`) and encoded exactly as in training; the value head scores it (a finished battle scores 1 / 0). Positions are evaluated in batches; slot b's policy reuses the trunk encoding from the first pass |
-| Chance | 3 random seeds per action pair (damage rolls, crits, accuracy, secondary effects) |
+| Chance | 3 random seeds per action pair in the first pass (damage rolls, crits, accuracy, secondary effects); more for the deciding cells while time remains. Each batch of simulations shares its seeds across cells, so cells are compared under the same luck |
 | Solving | Each world's payoff table is solved by regret matching (2,000 iterations); the opponent's candidates the simulator rejects in a world are dropped from its table |
-| Choosing | Strategies are summed by joint action over worlds, and our joint action is sampled from the result |
-| Budget | At most 10 s per decision (`--search-time`); usually 1-3 s, since it stops when every world's table is done |
+| Choosing | Strategies are summed by joint action over worlds (weighted by how often each was drawn), and our joint action is sampled from the result |
+| Using the time | A first pass (4 drawn worlds, 3 seeds per pair, ~1-3 s), then until the deadline the remaining time is shared equally between drawing more worlds (each searched in full) and adding 3 seeds at a time to the cells that decide a world: our and their options with at least 5% weight in the current solution, plus each side's 3 heaviest. Worlds stop being drawn after 20 repeats in a row (every likely world found). ~1,800 simulated turns in 12 s with 2 simulator processes |
+| Budget | 30 s per decision (`--search-time`) while there's time. With Showdown's timer on (VGC: 7 min of Your Time per game, 55 s per turn, 90 s team preview), `timer.py` plans the game's remaining time, minus a 15 s reserve, over the decisions still expected (the 75th percentile for the number of Pokemon left, from 262 arena games), never under 3 s while the turn allows, and always 5 s inside the turn's own limit; under 1.5 s left, the bot plays from the networks |
 
 Simulator details: a seed the simulator can't play (a crash) is left out of its cell. The built
 battle starts with an empty log, and every copy gets a fresh one (Showdown's `Battle.fromJSON` reuses the snapshot's log array; without this, copies
@@ -145,7 +146,16 @@ opponent's open team sheet, active Pokemon first, then HP, status (with counters
 abilities, PP, Mega Evolution, volatile effects (Taunt, Encore, Substitute, Perish Song, ...), side
 conditions, weather, terrain and field effects are set to the observed values; Pokemon that
 already fainted are taken off Showdown's count of Pokemon left, so a simulated line that knocks out
-the last ones ends the battle (without this, Showdown never ended such lines). For a replacement
+the last ones ends the battle (without this, Showdown never ended such lines). Each side's count of
+fainted Pokemon is set too (Last Respects; Supreme Overlord on switching in), an active Supreme
+Overlord Pokemon gets the count from when it switched in, and every Pokemon gets the hits it has
+taken from moves (Rage Fist). Mega Evolution comes from the battle's `-mega` messages, for both
+sides: poke-env keeps the base species name after an opponent Mega Evolves (and turns Garchomp-Mega-Z
+into Garchomp-Mega), so a Mega's ability is left to the simulator unless something changed it since.
+Before these fixes (2026-12-14) every world simulated an opponent's Mega in its base form and
+Last Respects / Supreme Overlord / Rage Fist as if nothing had fainted or been hit; on 2,286 arena
+turns, big misses of the predicted win chance (off by 25 points or more) were 16% of turns with an
+opponent Mega on the field against 9% otherwise. For a replacement
 decision every fainted active Pokemon with a healthy teammate is flagged to switch, mid-turn, as in
 a real battle. Checked against 256 live decisions on a local server: our HP, species / Mega forms,
 opponent HP % and usable moves all matched (0 mismatches).
@@ -167,10 +177,19 @@ so the matrix search was kept. The teams decided almost every set (the side with
 Opponent Stat Points from the ladder spread table vs the old fixed formula (both matrix search,
 10 s, 40 best-of-3 sets on 3,639 MetaVGC Reg M-C teams, each pair of teams swapped between the
 sides, after the Choice-lock fix): the table lost 15-25 in sets and 46-57 in games (table 45%, 95%
-interval 35-54%). Not a significant difference either way; the table is still the default.
+interval 35-54%). 60 more sets (seed 400, new team pairs; before the anytime search and the world
+fixes): 26-34 in sets, 70-83 in games. All 100 sets: the table lost 41-59 in sets (p = 0.09) and
+116-140 in games (table 45%, 95% interval 39-51%, p = 0.15). Not significant, but leaning towards
+the formula; the table is still the default.
 
 Comparing settings: `src/python/arena.py` plays two configurations against each other in
 best-of-3 sets on the local server (see README).
+
+Known issue in the networks' inputs (not fixed): the converted replays never mark a Pokemon as Mega
+(`is_mega` is 0 for every slot, and its species / base stats stay the base form), because replays
+have no requests and poke-env keeps the base species name after a Mega Evolution. In live play our
+own Megas are marked (the request names the form), so the networks see them in a form they never
+trained on; opponents' Megas look as in training.
 
 Not searched yet: team preview. Not used yet for the opponent's Stat Points: exact spreads of
 published teams that match the opponent's team sheet, and narrowing the spreads down during a battle

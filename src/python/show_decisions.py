@@ -56,6 +56,12 @@ def full(side: str, r: dict) -> str:
            f"  them: {' | '.join(m or '-' for m in pos['opp'])}   ({pos['opp_left']} left, side: {', '.join(pos['opp_side']) or '-'})",
            f"  field: {', '.join(pos['field']) or '-'}",
            f"  chosen: {' | '.join(r['chosen'])}"]  # fmt: skip
+    if r.get("timer"):
+        t = r["timer"]
+        out.append(f"  Showdown timer: {t['turn_left']} s this turn, {t['total_left']} s total; planned {t['planned']} s")
+    if r.get("effort"):
+        e = r["effort"]
+        out.append(f"  search effort: {e['worlds_drawn']} worlds drawn ({e['worlds']} distinct), {e['simulations']} simulated turns")
     if r.get("model"):
         for slot in ("a", "b"):
             out.append(f"  network, slot {slot}: " + ", ".join(f"{label} {p:.2f}" for label, p in r["model"][slot]))
@@ -65,7 +71,7 @@ def full(side: str, r: dict) -> str:
         for label, weight, value in search["mix"][:10]:
             out.append(f"    {weight:5.2f} {'' if value is None else f'{100 * value:6.2f}'}  {label}")
         for k, w in enumerate(search["worlds"], start=1):
-            out.append(f"  world {k}: win % now {100 * w['value_before']:.2f}; their back line {', '.join(w['opp_back'])}")
+            out.append(f"  world {k} (drawn {w.get('weight', 1)}x): win % now {100 * w['value_before']:.2f}; their back line {', '.join(w['opp_back'])}")
             out.append("    their Stat Points (HP/Atk/Def/SpA/SpD/Spe): "
                        + "; ".join(f"{name} {sp}" for name, sp in w["opp_stat_points"].items()))  # fmt: skip
             out.append("    their candidates (network prior):")
