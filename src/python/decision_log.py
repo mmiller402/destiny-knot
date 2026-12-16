@@ -12,6 +12,7 @@ Options are written as readable labels ("Sneasler: Quick Guard", "Incineroar: Fa
 """
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -121,6 +122,32 @@ class DecisionLog:
         line = json.dumps(record, ensure_ascii=False, default=_jsonable)
         with self.lock, self.path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
+
+    def live_path(self, battle_tag: str) -> Path:
+        return self.directory / f"live-{battle_tag}.json"
+
+    def write_live(self, battle_tag: str, data: dict):
+        """Replaces <directory>/live-<battle tag>.json, the decision being searched right now (read by
+        the reasoning server for the panel's live view). Best effort: a failed write is skipped."""
+        path = self.live_path(battle_tag)
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, default=_jsonable), encoding="utf-8")
+            for _ in range(3):  # Windows refuses to replace a file while it's being read
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    time.sleep(0.05)
+        except OSError:
+            pass
+
+    def clear_live(self, battle_tag: str):
+        for path in (self.live_path(battle_tag), self.live_path(battle_tag).with_suffix(".tmp")):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _jsonable(x):

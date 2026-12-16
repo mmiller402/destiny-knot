@@ -73,6 +73,7 @@ STAT_NAMES = {"hp": "hp", "atk": "atk", "def": "def", "spa": "spa", "spd": "spd"
 @dataclass
 class SearchConfig:
     time_budget: float = 30.0  # seconds per decision (most: play.py lowers it as Showdown's timer runs down)
+    switch_budget: float = 10.0  # seconds for replacing a fainted Pokemon (most; at most time_budget)
     own_candidates: int = 8  # joint actions kept per side at each position
     opp_candidates: int = 8
     slot_a_candidates: int = 6  # slot-a options expanded when building joint actions
@@ -81,6 +82,8 @@ class SearchConfig:
     refine_threshold: float = 0.05  # options with at least this weight get more seeds ...
     refine_top: int = 3  # ... and so do each side's this many heaviest options
     solver_iterations: int = 2000  # regret-matching iterations
+    progress_interval: float = 2.0  # seconds between progress snapshots (when choose() gets a callback)
+    progress_solve_budget: float = 0.1  # most seconds per snapshot spent re-solving worlds whose tables changed
     opponent_spreads: str = "table"  # "table" (ladder spreads, spreads.py) or "formula" (heuristic_spread only)
 
 
@@ -616,6 +619,12 @@ class WorldState:
     counts: np.ndarray  # simulated turns per cell
     outcomes: dict  # (i, j) -> each simulated turn's [win probability, our HP changes, their HP changes]
     weight: int = 1  # how many of the drawn worlds were this one
+    # The latest solution of its table: (simulations when solved, payoff, columns, our strategy, theirs).
+    # Up to date while no simulation has been added since; otherwise kept for progress snapshots.
+    solved: tuple | None = None
+
+    def stale(self) -> bool:
+        return self.solved is None or self.solved[0] != int(self.counts.sum())
 
 
 class MatrixSearch:
@@ -639,6 +648,11 @@ class MatrixSearch:
         self.executor = ThreadPoolExecutor(len(pool))
         self.counter = itertools.count()
         self.spreads = SpreadTable.load(fmt) if self.cfg.opponent_spreads == "table" else SpreadTable()
+        # Work done per world after the search stops, measured as it runs: solving its table once more
+        # (here) and anything the caller does per world before sending the choice (`finish_per_world`,
+        # e.g. labelling the decision log). The search stops early enough to fit it before the deadline.
+        self.solve_seconds = 0.02
+        self.finish_per_world = 0.0
 
     def _seed(self) -> list[int]:
         return [int(x) for x in self.rng.integers(1, 2**16, 4)]
@@ -689,18 +703,83 @@ class MatrixSearch:
     def close(self):
         self.executor.shutdown(wait=False)
 
+    def _solve(self, st: WorldState):
+        """(payoff, columns, our strategy, theirs) for the world's current table, solved once per
+        change of the table (solving is deterministic), or None if nothing was simulated yet."""
+        if not st.stale():
+            return st.solved[1:]
+        table = self._table(st)
+        if table is None:
+            return None
+        payoff, columns = table
+        t0 = time.time()
+        ours, theirs = solve_matrix_both(payoff, self.cfg.solver_iterations)
+        self.solve_seconds = 0.9 * self.solve_seconds + 0.1 * (time.time() - t0)
+        st.solved = (int(st.counts.sum()), payoff, columns, ours, theirs)
+        return st.solved[1:]
+
+    def _snapshot(self, states: list[WorldState], started: float, planned: float, worlds_drawn: int,
+                  simulations: int) -> dict:  # fmt: skip
+        """The search so far: the current mix over our joint actions (each world's latest solution,
+        averaged by weight; the heaviest worlds whose tables changed are re-solved first, within
+        `cfg.progress_solve_budget`), and the effort."""
+        t0 = time.time()
+        for st in sorted(states, key=lambda s: -s.weight):
+            if time.time() - t0 > self.cfg.progress_solve_budget:
+                break
+            if st.stale():
+                self._solve(st)
+        mass: dict[tuple[int, int], float] = {}
+        values: dict[tuple[int, int], list[tuple[float, float]]] = {}
+        total = 0
+        for st in states:
+            if st.solved is None:
+                continue
+            _, payoff, _, ours, _ = st.solved
+            for i, (joint, _, _) in enumerate(st.ev.own):
+                mass[joint] = mass.get(joint, 0.0) + st.weight * float(ours[i])
+                values.setdefault(joint, []).append((st.weight, float(payoff[i].mean())))
+            total += st.weight
+        ranked = sorted(mass, key=lambda j: -mass[j])
+        mix = [[list(j), round(mass[j] / total, 4), round(sum(w * v for w, v in values[j]) / sum(w for w, _ in values[j]), 6)]
+               for j in ranked]  # fmt: skip
+        return {"elapsed": round(time.time() - started, 1), "planned": round(planned, 1), "worlds": len(states),
+                "worlds_drawn": worlds_drawn, "simulations": simulations, "mix": mix}  # fmt: skip
+
     def choose(self, battle: DoubleBattle, ctx: BattleContext, batch: dict, ratings: dict, live_masks,
-               deadline=None) -> tuple[tuple[int, int], dict]:  # fmt: skip
+               deadline=None, progress=None) -> tuple[tuple[int, int], dict]:  # fmt: skip
         """Our joint action (option index per slot) and a summary for logging. `deadline()` gives
         the time (time.time()) to finish by, and may change while searching (e.g. when Showdown's
         timer message arrives); default `cfg.time_budget` seconds from now. The summary's "detail"
         holds everything the search looked at, for the decision log: per distinct world its weight,
         the opponent's assumed back line and Stat Points, both sides' candidates with their priors,
-        the payoff table, our solved strategy and every simulated turn; and the final mix."""
+        the payoff table, our solved strategy and every simulated turn; and the final mix.
+
+        `progress(snapshot)`, when given, is called about every `cfg.progress_interval` seconds while
+        searching with the mix so far (see `_snapshot`)."""
         started = time.time()
         if deadline is None:
             fixed = started + self.cfg.time_budget
             deadline = lambda: fixed  # noqa: E731
+        outer_deadline = deadline
+        states: list[WorldState] = []
+
+        def deadline() -> float:  # the outer deadline, less the work per world still to come after searching
+            stale = sum(1 for st in states if st.stale())  # the others' solutions are reused
+            return outer_deadline() - 0.2 - 1.2 * (stale * self.solve_seconds + len(states) * self.finish_per_world)
+
+        simulations, worlds_drawn = 0, self.cfg.worlds
+        next_report = started + self.cfg.progress_interval
+
+        def report(force: bool = False):
+            nonlocal next_report
+            if progress is None or (not force and time.time() < next_report):
+                return
+            next_report = time.time() + self.cfg.progress_interval
+            try:
+                progress(self._snapshot(states, started, outer_deadline() - started, worlds_drawn, simulations))
+            except Exception:
+                pass  # reporting never affects the search
         evaluator = Evaluator(self.model, self.cfg, ratings, self.value_fn)
         tools = (SideTools(ctx, own=True), SideTools(ctx, own=False))
         with torch.no_grad():
@@ -724,10 +803,11 @@ class MatrixSearch:
             joint = states[0].ev.own[0][0]
             return joint, {"reason": "single candidate", "detail": {"worlds": [], "mix": [[list(joint), 1.0, None]]}}
 
-        simulations, worlds_drawn = 0, self.cfg.worlds
         per_sim = None  # seconds per simulated turn, measured
         searched = []
+        report(force=True)
         for st in states:
+            report()
             if time.time() > deadline() and searched:
                 break
             t0 = time.time()
@@ -743,6 +823,7 @@ class MatrixSearch:
         rounds = {"worlds": 0, "seeds": 0}
         repeats_in_a_row, failures, worlds_left, turn = 0, 0, True, 0
         while states and per_sim is not None:
+            report()
             order = ["worlds", "seeds"] if worlds_left and spent["worlds"] <= spent["seeds"] else ["seeds", "worlds"]
             did = False
             for kind in order:
@@ -796,11 +877,10 @@ class MatrixSearch:
         values: dict[tuple[int, int], list[tuple[float, float]]] = {}
         world_details, total_weight = [], 0
         for st in sorted(states, key=lambda s: -s.weight):
-            table = self._table(st)
-            if table is None:
+            solution = self._solve(st)
+            if solution is None:
                 continue
-            payoff, columns = table
-            strategy = solve_matrix(payoff, self.cfg.solver_iterations)
+            payoff, columns, strategy, _ = solution
             world_details.append({
                 "weight": st.weight,
                 "value": round(float(st.ev.value), 6),
@@ -844,11 +924,10 @@ class MatrixSearch:
     def _important_cells(self, st: WorldState) -> list[tuple[int, int]]:
         """The cells that decide this world's game: our and their options that the current solution
         plays (or that are close behind)."""
-        table = self._table(st)
-        if table is None:
+        solution = self._solve(st)
+        if solution is None:
             return []
-        payoff, columns = table
-        ours, theirs = solve_matrix_both(payoff, self.cfg.solver_iterations)
+        _, columns, ours, theirs = solution
         rows = important(ours, self.cfg.refine_threshold, self.cfg.refine_top)
         cols = [columns[j] for j in important(theirs, self.cfg.refine_threshold, self.cfg.refine_top)]
         return [(i, j) for i in rows for j in cols]

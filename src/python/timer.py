@@ -52,19 +52,22 @@ class TimeSchedule:
     turn_margin: float = 5.0  # seconds left unused on the turn's own clock
     reserve: float = 15.0  # seconds of the game's total never planned for
     minimum: float = 3.0  # least time to plan per decision while the turn clock allows it
+    switch_budget: float = 10.0  # most seconds for replacing a fainted Pokemon (a much smaller choice)
 
-    def seconds(self, timer: TimerState | None, left: int) -> float:
+    def seconds(self, timer: TimerState | None, left: int, switch: bool = False) -> float:
         """Seconds to plan for this decision, from when Showdown started its clock."""
+        budget = min(self.budget, self.switch_budget) if switch else self.budget
         if timer is None:
-            return self.budget
+            return budget
         remaining = REMAINING_DECISIONS.get(min(left, 8), 1)
         share = max(self.minimum, (timer.total_left - self.reserve) / remaining)
-        return max(0.0, min(self.budget, share, timer.turn_left - self.turn_margin))
+        return max(0.0, min(budget, share, timer.turn_left - self.turn_margin))
 
-    def deadline(self, started: float, timer: TimerState | None, left: int) -> float:
-        """time.time() to finish the search by. A timer message from before this decision (this
-        one's hasn't arrived yet) still bounds the total, and its turn limit is used as is."""
+    def deadline(self, started: float, timer: TimerState | None, left: int, switch: bool = False) -> float:
+        """time.time() to finish the search by (`switch`: a replacement decision). A timer message
+        from before this decision (this one's hasn't arrived yet) still bounds the total, and its
+        turn limit is used as is."""
         if timer is None:
-            return started + self.budget
+            return started + self.seconds(None, left, switch)
         anchor = timer.received if timer.received >= started - 2.0 else started
-        return anchor + self.seconds(timer, left)
+        return anchor + self.seconds(timer, left, switch)

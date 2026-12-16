@@ -94,7 +94,8 @@ months combined, default 2), `--min-count` (teams needed per species and nature,
 
 The simulator copy in `showdown-server/` must be built (`node build`) even when playing on the
 official server. Other search options: `--search-time` (most seconds per decision, default 30;
-less as Showdown's timer runs down),
+less as Showdown's timer runs down), `--switch-time` (most seconds to replace a fainted Pokemon,
+default 10),
 `--sim-workers` (simulator processes, default 8), `--no-search` (sample from the model alone). Team
 preview and mid-turn switches (U-turn, Eject Button) always sample from the model.
 
@@ -156,13 +157,17 @@ python show_decisions.py ../../logs/play --battle 1234 --full     # a whole batt
 A panel that shows the bot's reasoning on Showdown itself:
 - the estimated win % by turn;
 - the move it chose and how;
-- the final mix;
+- the final mix, and a chart of how the leading options' weights moved while it searched (hover
+  for every option's weight at each moment);
 - per world, the opponent's assumed Pokemon and Stat Points, and the payoff table as a heatmap
   (our candidates down, theirs across, coloured by win % after the turn, with each candidate's
   network % and how often the bot plays it). Clicking a cell lists that pair's simulated turns:
   each one's win % and every Pokemon whose HP changed.
 
-Live, it shows the bot's latest decision. After a game, or in a replay, it follows the turn on
+Live, it shows the bot's latest decision, and while the bot is still thinking it also shows the
+search so far, updated about every 2 s: time used of the time planned, worlds and simulated turns,
+the current mix, and the chart up to now. (The bot writes this to `live-<battle>.json` beside its
+decision log and deletes it when it sends its choice.) After a game, or in a replay, it follows the turn on
 screen as you step through it (Showdown's own turn buttons, or click a point on the win % chart in
 replays).
 
@@ -179,6 +184,7 @@ replays).
    (the local server's client) and replay.pokemonshowdown.com, in both the classic client and the
    new one (it follows the battle in the focused panel, or in either side panel). When Tampermonkey first asks
    whether the script may connect to 127.0.0.1, allow it.
+   After the script changes (its `@version` goes up), import it again so Tampermonkey updates it.
 3. Click the **DK** tab on the right edge of the page to turn the panel on or off. It's off at
    first and remembered per site; while off it requests nothing. Turn it off before playing the
    bot yourself. Drag the panel by its title bar and resize it from the corner.
@@ -237,6 +243,33 @@ python arena.py --a matrix --b matrix --a-time 10 --b-time 3 --teams ../../teams
   time follows it.
 - Decision logs and replays go to `logs/arena/<date-time>/a` and `/b` (`--log-dir`,
   `--no-decision-log`); read them with `show_decisions.py` as above (a run's folder shows both sides).
+
+## Tournament (watching the bot play an event's Top 8)
+
+`src/python/tournament.py` has the bot pilot every team of a real event's Top 8 in a
+single-elimination bracket of best-of-3 sets on the local server, seeded by placing (1 v 8, 4 v 5,
+2 v 7, 3 v 6), with Showdown's timer on as at an event:
+
+```powershell
+cd src/python; .venv/Scripts/python tournament.py --event "2027 Stuttgart"
+```
+
+- Teams come from `data/teams/metavgc-m-c` and its `index.json` (placings from MetaVGC); any event
+  with all 8 placings works (`--event "2027 Frankfurt"`).
+- Two bot accounts play every set: `DKHigherSeed` pilots the better-seeded team, `DKLowerSeed` the
+  other. Both search at full effort: up to 55 s per decision (`--search-time`), less as the game's
+  7 minutes run down, and up to 10 s to replace a fainted Pokemon (`--switch-time`), with 6
+  simulator processes each (`--workers`).
+- Before each set the bracket is printed and it waits for Enter (`--no-pause` to run straight
+  through); each game's room link (https://localhost.psim.us/battle-...) is printed as it starts.
+  Open it in Chrome with the reasoning panel installed and pick either bot in the panel.
+- It checks that the Showdown server (port 8000) and the reasoning server (port 8765) answer before
+  starting, and stops with a one-line message if a bot loses its connection to the server.
+- A set takes about 15-30 minutes, the whole bracket (7 sets) about 2.5-3.5 hours. Logs, replays
+  and the bracket (`tournament.json`) go to `logs/tournament/<event>-<date-time>`.
+- To continue a stopped run: `tournament.py --resume ../../logs/tournament/<that folder>` keeps its
+  finished sets (an unfinished set is played again from the start) and logs to the same folder. To
+  pick up code changes mid-bracket, stop it at the "Press Enter" pause (Ctrl-C) and resume.
 
 ## Viewing the networks
 

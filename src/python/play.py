@@ -34,7 +34,7 @@ from poke_env.player import DoubleBattleOrder, Player
 from poke_env.teambuilder import ConstantTeambuilder
 
 from checkpoint import LoadedModel, load_checkpoint
-from decision_log import DecisionLog, label_search, option_label, position, species_name, top_options
+from decision_log import DecisionLog, joint_label, label_search, option_label, position, species_name, top_options
 from search import MatrixSearch, SearchConfig, can_search
 from simulator import SimPool
 from timer import TimeSchedule, TimerState, parse as parse_timer, pokemon_left
@@ -69,7 +69,8 @@ class DestinyKnotPlayer(Player):
         self.request_timer = request_timer
         self.timers: dict[str, TimerState] = {}  # battle tag -> latest "Time left" from Showdown
         self.timer_requested: set[str] = set()
-        self.schedule = TimeSchedule(budget=(search_config or SearchConfig()).time_budget)
+        config = search_config or SearchConfig()
+        self.schedule = TimeSchedule(budget=config.time_budget, switch_budget=config.switch_budget)
         self.decisions = DecisionLog(log_dir) if log_dir is not None else None
         url = getattr(kwargs.get("server_configuration"), "websocket_url", "") or ""
         self.server_name = "local" if ("localhost" in url or "127.0.0.1" in url) else "showdown"
@@ -210,7 +211,8 @@ class DestinyKnotPlayer(Player):
             record = {"battle": battle.battle_tag, "turn": battle.turn,
                       "kind": "replacement" if any(battle.force_switch) else "turn", "position": position(battle)}  # fmt: skip
         tag = battle.battle_tag
-        deadline = lambda: self.schedule.deadline(started, self.timers.get(tag), pokemon_left(battle))  # noqa: E731
+        switch = any(battle.force_switch)
+        deadline = lambda: self.schedule.deadline(started, self.timers.get(tag), pokemon_left(battle), switch)  # noqa: E731
         timer = self.timers.get(tag)
         if record is not None and timer is not None:
             record["timer"] = {"turn_left": timer.turn_left, "total_left": timer.total_left,
@@ -222,19 +224,42 @@ class DestinyKnotPlayer(Player):
         elif deadline() - time.time() < 1.5:
             how = "model (not searched: too little time left on Showdown's timer)"
         else:
+            history: list = []  # how the mix moved while searching: [seconds, [[label, weight], ...]] per snapshot
+
+            def progress(snapshot: dict):
+                mix = [[joint_label(battle, ctx, True, j), w, v] for j, w, v in snapshot["mix"][:8]]
+                if mix:  # (the first snapshot comes before any world is solved)
+                    history.append([snapshot["elapsed"], [[label, w] for label, w, _ in mix]])
+                self.decisions.write_live(tag, {
+                    "server": self.server_name, "player": self.username, "battle": tag, "turn": battle.turn,
+                    "kind": record["kind"], "updated": time.time(), **snapshot, "mix": mix, "history": history,
+                })  # fmt: skip
+
             try:
-                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings, masks, deadline=deadline)
+                (a, b), summary = self.search.choose(battle, ctx, batch, self.ratings, masks, deadline=deadline,
+                                                     progress=progress if record is not None else None)  # fmt: skip
                 detail = summary.pop("detail", None)
                 log.info("%s turn %s: search -> %s %s", battle.battle_tag, battle.turn, (a, b), summary)
                 if record is not None:
+                    t0 = time.time()
+                    labelled = label_search(battle, ctx, detail) if detail else None
+                    if detail and detail.get("worlds"):
+                        # The search leaves time for this before the deadline (the choice is sent after it)
+                        per_world = (time.time() - t0) / len(detail["worlds"])
+                        self.search.finish_per_world = 0.7 * self.search.finish_per_world + 0.3 * per_world
                     self._record({**record, "how": "search", "seconds": summary.get("seconds"),
                                   "effort": {k: summary.get(k) for k in ("worlds", "worlds_drawn", "simulations", "rounds")},
                                   "chosen": [option_label(battle, ctx, True, 0, a), option_label(battle, ctx, True, 1, b)],
-                                  "search": label_search(battle, ctx, detail) if detail else None})  # fmt: skip
+                                  "search": labelled, "sent_after": round(time.time() - started, 2),
+                                  "progress": history + ([[summary.get("seconds"), [[label, w] for label, w, _ in labelled["mix"][:8]]]]
+                                                         if labelled and history else [])})  # fmt: skip
                 return DoubleBattleOrder(option_order(battle, ctx, 0, a), option_order(battle, ctx, 1, b))
             except Exception as e:
                 log.warning("search failed in %s turn %s; sampling from the model", battle.battle_tag, battle.turn, exc_info=True)
                 how = f"model (search failed: {e!r:.300})"
+            finally:
+                if self.decisions is not None:
+                    self.decisions.clear_live(tag)
         with torch.no_grad():
             out = net(batch)
             value = float(torch.sigmoid(out["value"][0]))
@@ -317,6 +342,7 @@ def main():
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--no-search", action="store_true", help="play from the model alone (no simulator search)")
     parser.add_argument("--search-time", type=float, default=SearchConfig.time_budget, help="most seconds of search per decision (less as Showdown's timer runs down)")
+    parser.add_argument("--switch-time", type=float, default=SearchConfig.switch_budget, help="most seconds of search for replacing a fainted Pokemon")
     parser.add_argument("--sim-workers", type=int, default=8, help="Showdown simulator processes for the search")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--log-dir", type=Path, default=REPO / "logs" / "play",
@@ -342,7 +368,7 @@ def main():
         model,
         args.rating,
         seed=args.seed,
-        search_config=None if args.no_search else SearchConfig(time_budget=args.search_time),
+        search_config=None if args.no_search else SearchConfig(time_budget=args.search_time, switch_budget=args.switch_time),
         sim_workers=0 if args.no_search else args.sim_workers,
         account_configuration=AccountConfiguration(args.username, password),
         battle_format=args.format,

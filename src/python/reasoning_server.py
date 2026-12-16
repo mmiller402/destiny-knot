@@ -18,6 +18,8 @@ own pages (and its own) may read it from a browser.
 Endpoints:
     /api/battles                    every logged battle, newest first
     /api/battle?server=&tag=        one battle's records, grouped by the bot account that wrote them
+    /api/live?server=&tag=          the decision each bot is searching right now (live-<tag>.json, rewritten
+                                    by the bot about every 2 s while it thinks), by bot account
     /replay?server=&tag=            the saved replay with the panel
     /panel.js                       the panel script (the userscript file)
 """
@@ -26,6 +28,7 @@ import argparse
 import json
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -33,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 REPO = Path(__file__).resolve().parents[2]
 PANEL = REPO / "src" / "userscript" / "destiny-knot-reasoning.user.js"
 HOST = "127.0.0.1"
+LIVE_MAX_AGE = 90  # seconds: an older live file was left by a bot that stopped mid-search
 ALLOWED_ORIGINS = re.compile(r"^https://(play\.pokemonshowdown\.com|replay\.pokemonshowdown\.com|[a-z0-9-]+\.psim\.us)$")
 
 
@@ -99,6 +103,24 @@ class LogIndex:
             entry["updated"] = max(entry["updated"], record.get("time", ""))
             if record.get("kind") == "result" and record.get("replay"):
                 entry["replays"][bot] = record["replay"]
+
+    def live(self, server: str, tag: str) -> dict:
+        """The live search snapshots for a battle (see play.py), by bot account."""
+        key = battle_key(server, tag)
+        with self.lock:
+            entry = self.battles.get(key)
+            folders = list(entry["folders"]) if entry else []
+        found = {}
+        for folder in folders:
+            path = folder / f"live-{key[1]}.json"
+            try:
+                if time.time() - path.stat().st_mtime > LIVE_MAX_AGE:
+                    continue
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):  # none, or being replaced right now
+                continue
+            found[data.get("player") or folder.name] = data
+        return found
 
     def summary(self) -> list[dict]:
         rows = []
@@ -185,6 +207,8 @@ def make_handler(index: LogIndex):
                     index.refresh()
                     entry = index.battles.get(battle_key(query.get("server", "local"), query.get("tag", "")))
                     self._json({"bots": entry["bots"]} if entry else {"bots": {}})
+                elif url.path == "/api/live":
+                    self._json({"live": index.live(query.get("server", "local"), query.get("tag", ""))})
                 elif url.path == "/replay":
                     index.refresh()
                     self._replay(query)

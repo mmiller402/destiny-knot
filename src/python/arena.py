@@ -88,7 +88,7 @@ def run_side(side: Side, teams: list[str], args, barrier, results):
     bot_log.propagate = False  # keep the per-move lines out of the arena's output
 
     model = load_checkpoint(side.checkpoint)
-    search = None if side.mode == "none" else SearchConfig(time_budget=side.search_time, opponent_spreads=side.spreads)
+    search = None if side.mode == "none" else SearchConfig(time_budget=side.search_time, switch_budget=args.switch_time, opponent_spreads=side.spreads)
     player = DestinyKnotPlayer(
         model, args.rating, seed=side.seed, search_config=search, sim_workers=side.workers if search else 0,
         account_configuration=AccountConfiguration(side.username, None), battle_format=args.format,
@@ -136,6 +136,7 @@ def main():
     parser.add_argument("--a-checkpoint", type=Path, default=REPO / "models" / "destiny_knot.pt")
     parser.add_argument("--b-checkpoint", type=Path, default=REPO / "models" / "destiny_knot.pt")
     parser.add_argument("--search-time", type=float, default=10.0, help="seconds per decision (both sides)")
+    parser.add_argument("--switch-time", type=float, default=10.0, help="most seconds for replacing a fainted Pokemon (both sides)")
     parser.add_argument("--a-time", type=float, default=None, help="side A's seconds per decision (overrides --search-time)")
     parser.add_argument("--b-time", type=float, default=None, help="side B's seconds per decision (overrides --search-time)")
     parser.add_argument("--sets", type=int, default=10, help="best-of-3 sets to play (even: teams are swapped in pairs)")
